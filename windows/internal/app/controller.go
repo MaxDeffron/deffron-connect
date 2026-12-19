@@ -32,7 +32,8 @@ type Controller struct {
 	journal     *netguard.JournalStore
 	localRunner coreRunner
 	localDPI    *dpi.Runner
-	svcClient   *service.Client
+	svcClient   serviceClient
+	isAdmin     func() bool
 	ovpnWatcher *openvpn.Watcher
 
 	// The operation lock protects process and proxy ownership across I/O.
@@ -43,25 +44,29 @@ type Controller struct {
 	launchDPI   func(context.Context, model.AppSettings) error
 
 	// mu protects the status snapshot, including late replies from the daemon.
-	sessionID        uint64
-	lastServiceCheck time.Time
-	shutdownDone     chan struct{}
-	coreWarning      string
-	proxyWarning     string
-	state            model.ConnectionState
-	shuttingDown     bool
-	usingServiceCore bool
-	usingServiceDPI  bool
-	startedAt        *time.Time
-	lastError        string
-	healNotice       string
-	traffic          model.TrafficSample
-	cachedExitIP     ExternalIPInfo
-	probeExitIP      exitIPProbe
-	activeExitIP     *exitIPCheck
-	exitIPGeneration uint64
-	exitIPNode       string
-	streamCancel     context.CancelFunc
+	sessionID          uint64
+	failover           failoverRuntime
+	serviceGuard       bool
+	servicePending     bool
+	protectionExpected bool
+	lastServiceCheck   time.Time
+	shutdownDone       chan struct{}
+	coreWarning        string
+	proxyWarning       string
+	state              model.ConnectionState
+	shuttingDown       bool
+	usingServiceCore   bool
+	usingServiceDPI    bool
+	startedAt          *time.Time
+	lastError          string
+	healNotice         string
+	traffic            model.TrafficSample
+	cachedExitIP       ExternalIPInfo
+	probeExitIP        exitIPProbe
+	activeExitIP       *exitIPCheck
+	exitIPGeneration   uint64
+	exitIPNode         string
+	streamCancel       context.CancelFunc
 }
 
 func NewController(rootDir string) (*Controller, error) {
@@ -102,6 +107,7 @@ func newController(rootDir string, store *Store) *Controller {
 		store:       store,
 		journal:     netguard.NewJournalStore(dataDir),
 		svcClient:   service.NewClient(dataDir),
+		isAdmin:     service.IsCurrentProcessAdmin,
 		ovpnWatcher: openvpn.NewWatcher(),
 		state:       model.StateDisconnected,
 		probeExitIP: probeExitIP,
@@ -152,6 +158,9 @@ func (c *Controller) configInput(settings model.AppSettings, ovpnState *configge
 	if prof == nil || len(prof.Nodes) == 0 {
 		return configgen.BuildInput{}, fmt.Errorf("сначала добавьте подписку или хотя бы один сервер")
 	}
+	if err := validateProtection(settings); err != nil {
+		return configgen.BuildInput{}, err
+	}
 	if !validPorts(settings) {
 		return configgen.BuildInput{}, configgen.ErrPortConflict
 	}
@@ -197,7 +206,7 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 		c.mu.Unlock()
 		return nil
 	}
-	wasSvc := c.usingServiceCore
+	wasSvc := c.usingServiceCore || c.serviceGuard || c.servicePending
 	wasConnected := c.state == model.StateConnected
 	if !wasConnected {
 		c.resetExitIPLocked()
@@ -219,10 +228,12 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 		err = c.localRunner.ValidateConfig(cfgBytes)
 	}
 	needsTUN := settings.Mode == model.ModeTUN || settings.Mode == model.ModeTUNAndProxy
-	useService := needsTUN && !settings.DryRunMode && !service.IsCurrentProcessAdmin()
+	// A protected tunnel always belongs to the service, even when the
+	// WebView happens to be elevated. Losing the UI must not drop the filters.
+	useService := needsTUN && !settings.DryRunMode && (settings.ProtectTunnel() || wasSvc || !c.isAdmin())
 	if err == nil && useService {
 		if err = c.svcClient.EnsureReady(ctx, c.serviceExe, settings.ServiceAutostart); err != nil {
-			err = fmt.Errorf("для режима TUN нужна служба или права Админа: %w", err)
+			err = fmt.Errorf("Не удалось подготовить службу туннеля: %w", err)
 		}
 	}
 	if err == nil {
@@ -262,7 +273,7 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 	c.mu.Unlock()
 
 	if wasSvc && !useService {
-		if err := c.svcClient.StopCore(ctx); err != nil && !errors.Is(err, service.ErrServiceStopped) {
+		if err := c.stopServiceSession(ctx); err != nil {
 			return c.serviceStopFailed(err)
 		}
 	} else if !wasSvc && useService {
@@ -278,21 +289,20 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 	var pid int
 	if useService {
 		c.usedService = true
-		pid, err = c.svcClient.StartCore(ctx, input)
+		var active *bool
+		pid, active, err = c.svcClient.StartCore(ctx, input)
+		c.mu.Lock()
+		c.servicePending = active == nil && !errors.Is(err, service.ErrServiceStopped)
+		if active != nil {
+			c.serviceGuard = *active
+		} else if errors.Is(err, service.ErrServiceStopped) {
+			c.serviceGuard = false
+		}
+		c.mu.Unlock()
 	} else {
-		pid, err = c.localRunner.Start(cfgBytes)
+		pid, err = c.localRunner.StartValidated(cfgBytes)
 	}
 	if err != nil {
-		// Start performs one last validation before replacing a local core.
-		if wasConnected && !wasSvc && !useService {
-			if running, _ := c.localRunner.IsRunning(); running {
-				c.mu.Lock()
-				c.state = model.StateConnected
-				c.lastError = err.Error()
-				c.mu.Unlock()
-				return err
-			}
-		}
 		if wasSvc && useService && !errors.Is(err, service.ErrServiceStopped) {
 			// An IPC error cannot confirm that the previous core stopped.
 			return c.serviceStopFailed(err)
@@ -325,11 +335,13 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 	c.mu.Lock()
 	c.state = model.StateConnected
 	c.usingServiceCore = useService
+	c.protectionExpected = settings.ProtectTunnel()
 	c.coreWarning = ""
 	if c.startedAt == nil {
 		c.startedAt = &now
 	}
 	c.startStreamsLocked()
+	c.syncFailoverSelectorsLocked()
 	c.mu.Unlock()
 	return nil
 }
@@ -341,16 +353,28 @@ func (c *Controller) Disconnect(ctx context.Context) error {
 	return c.disconnectLocked(ctx)
 }
 
+// A stopped child can leave an intentional guard in the service. Acknowledge
+// its release before clearing ownership, even after a failed start reply.
+func (c *Controller) stopServiceSession(ctx context.Context) error {
+	if err := c.svcClient.StopCore(ctx); err != nil && !errors.Is(err, service.ErrServiceStopped) {
+		return err
+	}
+	c.mu.Lock()
+	c.serviceGuard, c.servicePending = false, false
+	c.mu.Unlock()
+	return nil
+}
+
 func (c *Controller) disconnectLocked(ctx context.Context) error {
 	c.mu.Lock()
 	c.sessionID++
 	c.resetExitIPLocked()
 	c.state = model.StateStopping
-	wasSvc := c.usingServiceCore
+	wasSvc := c.usingServiceCore || c.serviceGuard || c.servicePending
 	c.mu.Unlock()
 
 	if wasSvc {
-		if err := c.svcClient.StopCore(ctx); err != nil && !errors.Is(err, service.ErrServiceStopped) {
+		if err := c.stopServiceSession(ctx); err != nil {
 			return c.serviceStopFailed(err)
 		}
 	} else if err := c.localRunner.Stop(); err != nil {
@@ -371,6 +395,10 @@ func (c *Controller) EmergencyReset(ctx context.Context, dryRun bool) netguard.H
 	_ = c.stopDPILocked(ctx)
 	if svcSt := service.QueryOSServiceStatus(); svcSt.Running {
 		if rep, err := c.svcClient.Heal(ctx, false); err == nil && rep != nil {
+			c.mu.Lock()
+			c.serviceGuard, c.servicePending = false, false
+			c.mu.Unlock()
+			_ = c.endSessionLocked(ctx, nil)
 			_, _ = netguard.DisableSystemProxy(c.journal, true)
 			return *rep
 		}
@@ -417,18 +445,22 @@ func (c *Controller) Status(ctx context.Context) model.RuntimeStatus {
 	if c.state != model.StateConnected || c.coreWarning != "" || c.exitIPNode != resolved {
 		resolved = ""
 	}
+	unknown := c.servicePending || (c.coreWarning == unconfirmedCore && (c.protectionExpected || c.serviceGuard))
 	st := model.RuntimeStatus{
-		CurrentResolved: resolved,
-		State:           c.state,
-		ActiveProfileID: activeID,
-		SelectedNodeTag: selectedTag,
-		Mode:            settings.Mode,
-		StartedAt:       c.startedAt,
-		LastError:       c.lastError,
-		CoreWarning:     c.coreWarning,
-		ProxyWarning:    c.proxyWarning,
-		Traffic:         c.traffic,
-		Service:         svcSt,
+		KillSwitchUnknown: unknown,
+		KillSwitchActive:  !unknown && c.serviceGuard,
+		Failover:          c.failover.status,
+		CurrentResolved:   resolved,
+		State:             c.state,
+		ActiveProfileID:   activeID,
+		SelectedNodeTag:   selectedTag,
+		Mode:              settings.Mode,
+		StartedAt:         c.startedAt,
+		LastError:         c.lastError,
+		CoreWarning:       c.coreWarning,
+		ProxyWarning:      c.proxyWarning,
+		Traffic:           c.traffic,
+		Service:           svcSt,
 		OpenVPN: model.OpenVPNLiveInfo{
 			Enabled:       settings.OpenVPN.Enabled,
 			AdapterUp:     ovpnCur.AdapterUp,
@@ -440,6 +472,9 @@ func (c *Controller) Status(ctx context.Context) model.RuntimeStatus {
 		DPI:               dpiCur,
 		SingBoxVersion:    version,
 		SelfHealTriggered: c.healNotice,
+	}
+	if st.Failover.State == "" {
+		st.Failover.State = "idle"
 	}
 	return st
 }
@@ -466,7 +501,7 @@ func (c *Controller) installServiceLocked(auto bool) error {
 	// An upgrade stops the previous helper. Never interrupt an active
 	// tunnel or filter before the user has had a chance to disconnect.
 	c.mu.Lock()
-	busy, stopping := c.usingServiceCore || c.usingServiceDPI, c.shuttingDown
+	busy, stopping := c.usingServiceCore || c.usingServiceDPI || c.serviceGuard || c.servicePending, c.shuttingDown
 	c.mu.Unlock()
 	if stopping {
 		return errors.New("приложение завершает работу")
@@ -562,7 +597,7 @@ func (c *Controller) shutdown(ctx context.Context, done chan struct{}) {
 	if c.usedService && !settings.ServiceAutostart && ctx.Err() == nil {
 		// A failed stop or a new session means the helper is still needed.
 		ds, err := c.svcClient.Status(ctx)
-		if err != nil || ds.Running || ds.DPI.Running {
+		if err != nil || ds.Running || ds.DPI.Running || ds.KillSwitchActive {
 			return
 		}
 		if err := c.svcClient.QuitService(ctx); err != nil {

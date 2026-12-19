@@ -39,7 +39,8 @@ export interface ConfigCheck {
   dns: number;
 }
 
-export type SettingsPatch = Partial<Omit<AppSettings, 'dpi' | 'openvpn'>> & {
+export type SettingsPatch = Partial<Omit<AppSettings, 'dpi' | 'openvpn' | 'failover'>> & {
+  failover?: Partial<AppSettings['failover']>;
   dpi?: Partial<AppSettings['dpi']>;
   openvpn?: Partial<AppSettings['openvpn']>;
 };

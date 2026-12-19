@@ -35,13 +35,14 @@ export function Dialog({ title, onClose, children, compact = false, initialFocus
   );
 }
 
-export function ResetDialog({ onClose, onConfirm }: { onClose: () => void; onConfirm: () => void }) {
+export function ResetDialog({ onClose, onConfirm, killSwitchActive }: { killSwitchActive: boolean; onClose: () => void; onConfirm: () => void }) {
   const { t } = useI18n();
   const title = t('Сбросить сетевые настройки?');
   return (
     <Dialog title={title} onClose={onClose} compact>
       <div className="panel-title row"><IconLifeBuoy size={16} />{title}</div>
       <p>{t('Это может прервать соединения и изменить настройки системного прокси. Если работает другой VPN, отмените сброс.')}</p>
+      {killSwitchActive && <p>{t('Сброс также снимает блокировку Kill Switch. Приложения смогут подключаться напрямую.')}</p>}
       <div className="row" style={{ justifyContent: 'flex-end' }}>
         <button className="btn" onClick={onClose}>{t('Отмена')}</button>
         <button className="btn btn-danger" onClick={onConfirm}>{t('Сбросить сеть')}</button>

@@ -472,6 +472,39 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
 
 .switch input:disabled + .switch-track, .input:disabled { opacity: .5; cursor: default; }
 
+.switch input:focus-visible + .switch-track { outline: 2px solid var(--accent); outline-offset: 3px; }
+.settings-page, .protection-panel, .priority-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-page { flex: none; gap: 12px; }
+.settings-actions { justify-content: flex-end; }
+.settings-actions[data-dirty=true] {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  padding: 8px 12px;
+  box-shadow: var(--shadow-sm);
+}
+.protection-panel .text-muted { margin-top: 2px; line-height: 1.35; }
+.protection-panel .select { width: 184px; flex-shrink: 0; }
+.failover-options { align-items: stretch; }
+.failover-options .panel-subtle { align-items: flex-start; gap: 6px; }
+.priority-list {
+  border-left: 2px solid var(--border-strong);
+  padding-left: 12px;
+  gap: 6px;
+}
+.priority-list .priority-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.priority-list ol { margin: 0; padding: 0; max-height: 137px; overflow-y: auto; }
+.priority-list li { padding: 4px 0; border-top: 1px solid var(--border-subtle); }
+.priority-list button:first-of-type svg { transform: rotate(180deg); }
+
+.network-warnings[data-blocked=true] { background: var(--danger-soft); color: var(--danger-fg); }
 .network-warnings {
   padding: 7px 16px;
   font-size: 12px;
@@ -510,7 +543,11 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
 
 .tunnel-overview > .row:first-child { min-width: 0; }
 .tunnel-overview > .row:last-child { flex-shrink: 0; white-space: nowrap; }
+.tunnel-panel[data-blocked=true] .tunnel-overview { flex-wrap: wrap; }
+.tunnel-panel[data-blocked=true] .tunnel-overview > .row:last-child { flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .tunnel-summary { flex-wrap: wrap; }
+.preferred-server { overflow-wrap: anywhere; }
+.notice-bar[role=status] { position: sticky; top: 0; z-index: 2; }
 .tunnel-summary .server-tag {
   display: block;
   max-width: 160px;

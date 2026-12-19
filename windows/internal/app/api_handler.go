@@ -91,8 +91,8 @@ func buildAPIMux(ctrl *Controller, onCopyClipboard func(text string) error, dial
 			ID string `json:"id"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if err := ctrl.Store().DeleteProfile(req.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+		if err := ctrl.DeleteProfile(req.ID); err != nil {
+			writeErr(w, http.StatusConflict, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})

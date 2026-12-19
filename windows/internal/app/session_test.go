@@ -26,7 +26,7 @@ type syntheticCore struct {
 
 func (r *syntheticCore) ValidateConfig([]byte) error { return nil }
 
-func (r *syntheticCore) Start([]byte) (int, error) {
+func (r *syntheticCore) StartValidated([]byte) (int, error) {
 	r.starts++
 	return 123, r.startErr
 }

@@ -114,6 +114,9 @@ type RuleCatalogGroup struct {
 
 // RuntimeStatus возвращается во фронтенд для отрисовки главного экрана.
 type RuntimeStatus struct {
+	KillSwitchUnknown bool            `json:"kill_switch_unknown"`
+	KillSwitchActive  bool            `json:"kill_switch_active"`
+	Failover          FailoverStatus  `json:"failover"`
 	State             ConnectionState `json:"state"`
 	ActiveProfileID   string          `json:"active_profile_id"`
 	SelectedNodeTag   string          `json:"selected_node_tag"`

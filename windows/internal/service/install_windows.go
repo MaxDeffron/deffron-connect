@@ -22,6 +22,14 @@ func currentSID() (string, error) {
 	return u.User.Sid.String(), nil
 }
 
+// Keep existing personal installations and shortcuts working. Pin both
+// supported desktop filenames to the same portable directory.
+func isInstallerCaller(exe, caller string) bool {
+	root := filepath.Dir(filepath.Dir(exe))
+	return strings.EqualFold(caller, filepath.Join(root, "DeffronConnect.exe")) ||
+		strings.EqualFold(caller, filepath.Join(root, "myvpn.exe")) || strings.EqualFold(caller, exe)
+}
+
 // UAC may use a different administrator's credentials. Read the SID from
 // the initiating desktop process and verify it belongs to this installation.
 func desktopSID(exe, pidText string) (string, error) {
@@ -43,8 +51,7 @@ func desktopSID(exe, pidText string) (string, error) {
 		return "", err
 	}
 	caller := windows.UTF16ToString(buf[:n])
-	desktop := filepath.Join(filepath.Dir(filepath.Dir(exe)), "DeffronConnect.exe")
-	if !strings.EqualFold(caller, desktop) && !strings.EqualFold(caller, exe) {
+	if !isInstallerCaller(exe, caller) {
 		return "", errOtherInstall
 	}
 	var tok windows.Token

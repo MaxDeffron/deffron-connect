@@ -5,8 +5,10 @@ import { build } from 'vite';
 import { chromium } from 'playwright';
 
 const fixtures = {
-  status: { state: 'disconnected', selected_node_tag: 'auto', dpi: { available: true }, traffic: {}, service: {}, openvpn: {} },
+  status: { state: 'disconnected', kill_switch_active: false, failover: { state: 'idle', sequence: 0 }, selected_node_tag: 'auto', dpi: { available: true }, traffic: {}, service: {}, openvpn: {} },
   settings: {
+    kill_switch: true,
+    failover: { mode: 'smart', notify: true, background_checks: false, auto_return: false, priority: {} },
     mode: 'tun', mixed_port: 20808, mtu: 9000, clash_api_port: 29090,
     per_app: { mode: 'global', targets: [], presets: [] },
     dpi: { preset: 'general', game_filter: 'all', ipset_mode: 'loaded', custom_domains: [] },
@@ -145,6 +147,9 @@ async function checkSettingsDrafts(page, settings, saves) {
   assert.ok(await scope.isVisible());
   assert.ok(await strict.isDisabled());
   assert.ok(await mtu.isDisabled());
+  assert.ok(await checkbox('Kill Switch').isDisabled());
+  assert.equal(await checkbox('Kill Switch').isChecked(), false);
+  assert.equal(settings.kill_switch, true);
   assert.ok(await port.isEnabled());
   assert.ok(settings.strict_route);
   settings.mode = 'tun';
@@ -272,10 +277,232 @@ async function checkNodeClicks(page) {
   await page.locator('.server-tag').getByText('Frankfurt', { exact: true }).waitFor();
   await connected.waitFor();
   assert.deepEqual(calls, ['Amsterdam', 'connect', 'Frankfurt']);
-  await page.getByText('Auto-select by latency').dblclick();
-  await page.locator('.server-tag').getByText('auto', { exact: true }).waitFor();
+  await page.getByText('Automatic server selection').dblclick();
+  await page.locator('.server-tag').getByText('Automatic', { exact: true }).waitFor();
   await connected.waitFor();
   assert.deepEqual(calls, ['Amsterdam', 'connect', 'Frankfurt', 'auto']);
+  await page.unroute('http://ui.test/api/**', handle);
+}
+
+async function checkProtection(page, settings, saves) {
+  const status = { ...fixtures.status, state: 'connected', active_profile_id: 'demo',
+    selected_node_tag: 'Amsterdam', current_resolved: 'Amsterdam', kill_switch_active: true,
+    service: { installed: true, running: true } };
+  const other = {
+    ...demoProfile, id: 'second', name: 'Other profile',
+    nodes: ['Berlin', 'Amsterdam', 'Amsterdam', 'auto'].map((tag, i) => ({ ...demoProfile.nodes[0], id: String(i), tag })),
+  };
+  const actions = [];
+  const handle = async route => {
+    const req = route.request();
+    const { pathname } = new URL(req.url());
+    if (pathname === '/api/status') return route.fulfill({ json: status });
+    if (pathname === '/api/profiles') return route.fulfill({ json: { profiles: [demoProfile, other] } });
+    if (pathname === '/api/nodes/select') {
+      actions.push(req.postDataJSON().node_tag);
+      status.current_resolved = status.selected_node_tag = req.postDataJSON().node_tag;
+      status.failover = { state: 'idle', sequence: status.failover.sequence };
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (pathname === '/api/connect' || pathname === '/api/disconnect') {
+      actions.push(pathname);
+      const connect = pathname === '/api/connect';
+      Object.assign(status, {
+        state: connect ? 'connected' : 'disconnected', kill_switch_active: connect,
+        last_error: '', failover: { state: 'idle', sequence: status.failover.sequence },
+      });
+      return route.fulfill({ json: status });
+    }
+    return route.fallback();
+  };
+  await page.route('http://ui.test/api/**', handle);
+  const update = async patch => {
+    Object.assign(status, patch);
+    await page.clock.fastForward(1250);
+  };
+  const checkbox = name => page.getByRole('checkbox', { name, exact: true });
+  const toggle = name => checkbox(name).locator('..').click();
+  const saved = page.getByText('Settings saved', { exact: true });
+  const save = async () => {
+    await page.getByRole('button', { name: 'Save settings' }).click();
+    await saved.waitFor();
+    await page.clock.fastForward(5000);
+    await saved.waitFor({ state: 'detached' });
+  };
+  const settingsTab = page.locator('.nav-item').last();
+  const dashboard = page.locator('.nav-item').first();
+  const mode = page.getByRole('combobox', { name: 'Server failover' });
+  const add = page.getByRole('combobox', { name: 'Add server to list' });
+  const order = page.locator('.priority-list li .priority-name');
+  const summary = page.locator('.tunnel-summary');
+  const preferred = page.locator('.node-name').first();
+  const exitCheck = page.getByRole('button', { name: 'Check VPN exit IP' });
+  const unavailable = page.getByRole('button', { name: 'IP check unavailable', disabled: true });
+  const toggleNames = ['Background checks', 'Auto-return', 'Switch notifications'];
+  const screenshot = async name => {
+    assert.ok(await page.locator('main, .statusbar, .topbar').evaluateAll(els =>
+      els.every(n => n.scrollWidth <= n.clientWidth + 1 && n.clientHeight > 0)));
+    if (!shots) return;
+    await page.mouse.move(0, 0);
+    await page.screenshot({ animations: 'disabled', path: shots + '/' + name + '-900x600.png' });
+  };
+
+  settings.failover.priority = { second: ['Berlin', 'Berlin', 'Old server', 'auto'] };
+  await page.reload();
+  await summary.getByText('Kill Switch').waitFor();
+  await exitCheck.waitFor();
+  await page.clock.fastForward(60000); // Unexpected IP checks and subscription pings fail the mock.
+  assert.doesNotMatch(await page.locator('main').innerText(), /URLTEST|select by latency/i);
+  await settingsTab.click();
+  assert.equal(await mode.inputValue(), 'smart');
+  assert.equal(await checkbox('Kill Switch').isChecked(), true);
+  assert.deepEqual(await Promise.all(toggleNames.map(name => checkbox(name).isChecked())), [false, false, true]);
+  await toggle('OpenVPN compatibility');
+  await page.getByText(/unrecognized work VPN adapter/).waitFor();
+  await toggle('Kill Switch');
+  assert.equal(await page.getByText(/unrecognized work VPN adapter/).count(), 0);
+  await save();
+  assert.deepEqual(saves.at(-1), { kill_switch: false, openvpn: { enabled: true } });
+  await toggle('OpenVPN compatibility');
+  await toggle('Kill Switch');
+  await save();
+
+  await mode.selectOption('manual');
+  for (const name of toggleNames) assert.ok(await checkbox(name).isDisabled());
+  await mode.selectOption('same_country');
+  await page.getByText(/available server in the same country/).waitFor();
+  await mode.selectOption('priority');
+  await page.getByText(/Empty list/).waitFor();
+  assert.equal(await add.locator('option[value="Berlin"]').count(), 0);
+  for (const tag of ['Paris', 'Stockholm', 'Warsaw']) await add.selectOption(tag);
+  assert.equal(await add.locator('option[value="Paris"]').count(), 0);
+  await page.getByRole('button', { name: 'Move “Stockholm” up' }).click();
+  await page.getByRole('button', { name: 'Move “Paris” down' }).click();
+  assert.deepEqual(await order.allTextContents(), ['Stockholm', 'Warsaw', 'Paris']);
+  await page.getByRole('button', { name: 'Remove “Warsaw”' }).click();
+  await screenshot('priority-en');
+
+  // Polling can change the active profile without discarding or copying draft tags.
+  await update({ active_profile_id: 'second' });
+  await page.locator('.priority-list').getByText('Other profile').waitFor();
+  assert.deepEqual(await order.allTextContents(), ['Berlin', 'Old server']);
+  await page.getByText('Unavailable in profile').waitFor();
+  assert.deepEqual(await add.locator('option').allTextContents(), ['Add server…', 'Amsterdam']);
+  await update({ active_profile_id: 'unknown' });
+  await page.getByText('Activate a profile in Subscriptions.').waitFor();
+  assert.equal(await add.count(), 0);
+  await update({ active_profile_id: 'demo' });
+  await page.locator('.priority-list').getByText('Europe').waitFor();
+  assert.deepEqual(await order.allTextContents(), ['Stockholm', 'Paris']);
+  for (const name of toggleNames) await toggle(name);
+  await save();
+  assert.deepEqual(saves.at(-1), { failover: {
+    mode: 'priority', priority: { demo: ['Stockholm', 'Paris'] }, background_checks: true, auto_return: true, notify: false,
+  } });
+  assert.deepEqual(actions, []);
+  assert.equal(settings.failover.priority.second[0], 'Berlin');
+  for (const tag of ['Stockholm', 'Paris']) await page.getByRole('button', { name: 'Remove “' + tag + '”' }).click();
+  await save();
+  assert.deepEqual(saves.at(-1), { failover: { priority: { demo: [] } } });
+
+  await dashboard.click();
+  const first = { from: 'Amsterdam', to: 'Frankfurt', state: 'switched', sequence: 1 };
+  const changed = page.getByText(/Automatically switched from/);
+  await update({ current_resolved: 'Frankfurt', failover: first });
+  await summary.getByText('Frankfurt').waitFor();
+  assert.equal(await changed.count(), 0);
+  await page.clock.fastForward(60000);
+  assert.equal(await changed.count(), 0);
+  await settingsTab.click();
+  await mode.selectOption('smart');
+  for (const name of toggleNames) await toggle(name);
+  await save();
+  await dashboard.click();
+  assert.equal(await changed.count(), 0);
+  await summary.getByText('Preferred server is “Amsterdam”').waitFor();
+  await page.locator('tr.row-selected').getByText('Preferred', { exact: true }).waitFor();
+  await page.locator('tr').filter({ hasText: 'Frankfurt' }).getByText('Active', { exact: true }).waitFor();
+  await preferred.click();
+  await summary.getByText('Amsterdam').waitFor();
+  assert.deepEqual(actions, ['Amsterdam']);
+
+  for (const [state, label] of [['checking', 'Checking server…'], ['switching', 'Switching servers…'], ['waiting', 'Waiting for a server']]) {
+    await update({ failover: { state, sequence: 1 } });
+    await summary.getByText(label).waitFor();
+    if (state !== 'checking') {
+      await unavailable.waitFor();
+      assert.equal(await page.locator('.statusbar .status-dot.online').count(), 0);
+    }
+  }
+  await preferred.click();
+  await exitCheck.waitFor();
+  assert.deepEqual(actions, ['Amsterdam', 'Amsterdam']);
+  await update({ current_resolved: '', failover: { ...first, sequence: 2 } });
+  await changed.waitFor();
+  await summary.getByText('Frankfurt').waitFor();
+  await screenshot('switched-en');
+  await page.clock.fastForward(5000);
+  await update({});
+  assert.equal(await changed.count(), 0);
+  await update({ active_profile_id: 'second', current_resolved: 'Berlin', failover: { ...first, to: 'Berlin', sequence: 3 } });
+  await summary.getByText('Berlin').waitFor();
+  assert.equal(await changed.count(), 0);
+  await update({ active_profile_id: 'demo', selected_node_tag: 'auto', current_resolved: 'auto (Frankfurt)', failover: first });
+  await summary.getByText('Preferred server is “Automatic”').waitFor();
+  await page.locator('tr').filter({ hasText: 'Frankfurt' }).getByText('Active', { exact: true }).waitFor();
+
+  const failure = { state: 'error', failover: { state: 'idle', sequence: 3 },
+    kill_switch_active: true, last_error: 'Ядро VPN остановлено: exit status 1' };
+  await update(failure);
+  await page.getByRole('alert').filter({ hasText: /blocking VPN traffic/ }).waitFor();
+  await summary.getByText('VPN traffic blocked').waitFor();
+  await unavailable.waitFor();
+  assert.equal(await page.locator('.statusbar .status-dot.online').count(), 0);
+  await settingsTab.click();
+  await page.getByRole('button', { name: 'Open connection' }).click();
+  await page.getByRole('button', { name: 'Emergency network reset' }).click();
+  await page.getByRole('dialog').getByText(/Reset also releases Kill Switch/).waitFor();
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await page.locator('.language-switch [lang=ru]').click();
+  await screenshot('blocked-ru');
+  await page.locator('.language-switch [lang=en]').click();
+  await page.getByRole('button', { name: 'Retry connection' }).click();
+  await exitCheck.waitFor();
+  assert.equal(actions.at(-1), '/api/connect');
+  await update(failure);
+  const unblock = page.getByRole('button', { name: 'Disconnect and unblock' });
+  await unblock.waitFor();
+  await unblock.click();
+  await page.getByText('Traffic unblocked').waitFor();
+  await page.getByRole('button', { name: 'Check network IP' }).waitFor();
+  assert.deepEqual(actions, ['Amsterdam', 'Amsterdam', '/api/connect', '/api/disconnect']);
+  assert.equal(await page.getByRole('alert').count(), 0);
+  // A service timeout cannot confirm the guard or the VPN path. Keep disconnect available.
+  await update({ state: 'connected', kill_switch_active: true, kill_switch_unknown: true });
+  await summary.getByText('Kill Switch status unknown').waitFor();
+  await page.getByRole('alert').filter({ hasText: /Traffic may be blocked/ }).waitFor();
+  await unavailable.waitFor();
+  assert.ok(await unblock.isEnabled());
+  await update({ state: 'error', kill_switch_active: false, last_error: 'Сначала снимите блокировку Kill Switch' });
+  await page.getByText(/Use Disconnect and unblock to release/).waitFor();
+  await page.getByRole('button', { name: 'Retry connection' }).waitFor();
+  await unblock.click();
+  await page.getByRole('status').getByText('Kill Switch status unknown').waitFor();
+  assert.equal(actions.at(-1), '/api/disconnect');
+  await unavailable.waitFor();
+  await update({ kill_switch_unknown: false });
+  await page.getByRole('button', { name: 'Check network IP' }).waitFor();
+
+  settings.mode = 'tun_and_proxy';
+  settings.kill_switch = false;
+  Object.assign(status, failure);
+  await page.reload();
+  await page.getByText(/Use Disconnect and unblock to restore access/).waitFor();
+  await settingsTab.click();
+  assert.ok(await checkbox('Kill Switch').isEnabled());
+  assert.equal(await checkbox('Kill Switch').isChecked(), false);
+  settings.mode = 'tun';
+  settings.kill_switch = true;
   await page.unroute('http://ui.test/api/**', handle);
 }
 
@@ -306,9 +533,6 @@ async function checkExternalIP(page, settings) {
     return route.fallback();
   });
 
-  // Control the status poll and the short delay before the automatic VPN check.
-  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
-  await page.clock.pauseAt(new Date('2026-01-01T00:00:10Z'));
   const updateStatus = async patch => {
     Object.assign(status, patch);
     await page.clock.fastForward(1250);
@@ -318,9 +542,13 @@ async function checkExternalIP(page, settings) {
   const retry = page.getByRole('button', { name: /VPN exit IP.*Check failed. Retry/ });
   const masked = page.getByText('20*.***.***.*** · NL', { exact: true });
   const waitForCheck = async () => {
-    await page.getByRole('button', { name: /VPN exit IP.*checking/, disabled: true }).waitFor();
+    const check = page.getByRole('button', { name: 'Check VPN exit IP' });
+    await check.waitFor();
     assert.doesNotMatch(await page.locator('main').innerText(), /203\.0\.113|198\.51\.100/);
-    await page.clock.fastForward(700);
+    const count = checks.length;
+    await page.clock.fastForward(10000);
+    assert.equal(checks.length, count);
+    await check.click();
   };
 
   await page.reload();
@@ -342,7 +570,7 @@ async function checkExternalIP(page, settings) {
   await unavailable.waitFor();
   assert.ok(await refresh.isDisabled());
   answer = vpn;
-  await updateStatus({ state: 'connected', started_at: '2026-01-01T00:00:15Z', current_resolved: 'auto (South)' });
+  await updateStatus({ state: 'connected', started_at: '2026-01-01T00:00:15Z', current_resolved: 'South' });
   await waitForCheck();
   await masked.waitFor();
   finishDirect(direct);
@@ -361,7 +589,7 @@ async function checkExternalIP(page, settings) {
   await page.getByText(vpn.ip + ' · NL').waitFor();
 
   // Automatic failover, a restart on the same node and a profile change all need fresh checks.
-  for (const change of [{ current_resolved: 'auto (East)' }, { started_at: '2026-01-01T00:00:30Z' }, { active_profile_id: 'second' }]) {
+  for (const change of [{ current_resolved: 'East' }, { started_at: '2026-01-01T00:00:30Z' }, { active_profile_id: 'second' }]) {
     await updateStatus(change);
     await waitForCheck();
     await masked.waitFor();
@@ -520,7 +748,11 @@ try {
         // Mirror the server's partial settings updates and active preset sync.
         for (const [key, value] of Object.entries(patch)) {
           if (key === 'openvpn' || key === 'dpi') Object.assign(settings[key], value);
-          else settings[key] = value;
+          else if (key === 'failover') {
+            const { priority, ...changes } = value;
+            Object.assign(settings.failover, changes);
+            Object.assign(settings.failover.priority, priority);
+          } else settings[key] = value;
         }
         const { mode, targets, presets, active_preset_id } = settings.per_app;
         const active = presets.find(preset => preset.id === active_preset_id);
@@ -633,7 +865,7 @@ try {
   await dialog.getByText('Diagnostics copied to clipboard').waitFor();
   const copied = await page.evaluate(() => window.copied);
   assert.match(copied, /check=ok routes=11 dns=5/);
-  assert.ok(copied.startsWith(clientName + ' v1.2.1'));
+  assert.ok(copied.startsWith(clientName + ' v1.3.0'));
   assert.match(copied, /Deffron Connect Safe Debug Bundle/);
   await page.keyboard.press('Escape');
   await dialog.waitFor({ state: 'detached' });
@@ -677,6 +909,10 @@ try {
   await checkSettingsDrafts(page, settings, saves);
   await checkAppRouting(page, settings, saves);
   await checkNodeClicks(page);
+  // Poll local status deterministically, with every external IP request triggered by hand.
+  await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
+  await page.clock.pauseAt(new Date('2026-01-01T00:00:10Z'));
+  await checkProtection(page, settings, saves);
   await checkExternalIP(page, settings);
   await page.close();
   console.log(clientName, 'RU + EN, seven tabs, three window sizes');

@@ -106,13 +106,16 @@ func (c *Client) Status(ctx context.Context) (*DaemonStatusResponse, error) {
 	return resp.Status, err
 }
 
-func (c *Client) StartCore(ctx context.Context, in configgen.BuildInput) (int, error) {
+func (c *Client) StartCore(ctx context.Context, in configgen.BuildInput) (int, *bool, error) {
 	req := &StartCoreRequest{
 		Settings: in.Settings, Nodes: in.Nodes, SelectedNodeTag: in.SelectedNodeTag,
 		OpenVPNState: in.OpenVPNState,
 	}
 	resp, err := c.call(ctx, request{Command: "start", Core: req})
-	return resp.PID, err
+	if err == nil && (resp.KillSwitchActive == nil || *resp.KillSwitchActive != in.Settings.ProtectTunnel()) {
+		err = errors.New("Защита Kill Switch недоступна")
+	}
+	return resp.PID, resp.KillSwitchActive, err
 }
 
 func (c *Client) StopCore(ctx context.Context) error {

@@ -16,6 +16,9 @@ func (r *StartCoreRequest) build(runtimeDir string) ([]byte, error) {
 	if s.DryRunMode || (s.Mode != model.ModeTUN && s.Mode != model.ModeTUNAndProxy) {
 		return nil, errors.New("служба принимает только запросы TUN")
 	}
+	if err := s.ValidateTunnelDNS(); err != nil {
+		return nil, err
+	}
 	if s.MixedPort < 1024 || s.ClashAPIPort < 1024 || s.MixedPort == s.ClashAPIPort ||
 		len(strings.TrimSpace(s.ClashAPISecret)) < 16 || strings.ContainsAny(s.ClashAPISecret, "\r\n\x00") {
 		return nil, errors.New("недопустимые параметры локального API")

@@ -9,14 +9,26 @@ import (
 	"time"
 
 	"myvpn/internal/configgen"
+	"myvpn/internal/dpi"
 	"myvpn/internal/model"
 	"myvpn/internal/netguard"
 	"myvpn/internal/service"
 )
 
+type serviceClient interface {
+	EnsureReady(context.Context, string, bool) error
+	Status(context.Context) (*service.DaemonStatusResponse, error)
+	StartCore(context.Context, configgen.BuildInput) (int, *bool, error)
+	StopCore(context.Context) error
+	StartDPI(context.Context, dpi.LaunchSpec) (int, error)
+	StopDPI(context.Context) error
+	Heal(context.Context, bool) (*netguard.HealReport, error)
+	QuitService(context.Context) error
+}
+
 type coreRunner interface {
 	ValidateConfig([]byte) error
-	Start([]byte) (int, error)
+	StartValidated([]byte) (int, error)
 	Stop() error
 	IsRunning() (bool, *time.Time)
 	AppendLog(string, string, string)
@@ -36,20 +48,36 @@ func (c *Controller) resumeService(settings model.AppSettings) bool {
 	defer cancel()
 	ds, err := c.svcClient.Status(ctx)
 	if err != nil {
-		return !errors.Is(err, service.ErrServiceStopped)
+		if errors.Is(err, service.ErrServiceStopped) {
+			return false
+		}
+		c.servicePending, c.usedService = true, true
+		c.state, c.lastError = model.StateError, unconfirmedCore
+		return true
 	}
 	c.usingServiceDPI = ds.DPI.Running
-	c.usedService = ds.DPI.Running
+	c.usedService = ds.DPI.Running || ds.KillSwitchActive
+	c.serviceGuard = ds.KillSwitchActive
 	if !ds.Running {
+		if ds.KillSwitchActive {
+			c.state = model.StateError
+			c.lastError = "Ядро VPN остановлено"
+		}
 		return false
 	}
 	j, _ := c.journal.Load()
 	if settings.Mode == model.ModeSystemProxy {
+		c.servicePending, c.usedService = true, true
+		c.state, c.lastError = model.StateError, unconfirmedCore
 		return true
 	}
 	c.state = model.StateConnected
 	c.usingServiceCore = true
 	c.usedService = true
+	c.protectionExpected = settings.ProtectTunnel()
+	if c.protectionExpected && !ds.KillSwitchActive {
+		c.coreWarning = "Защита Kill Switch недоступна"
+	}
 	if j != nil && j.ProxyActive && j.OurProxyAddress == fmt.Sprintf("127.0.0.1:%d", settings.MixedPort) {
 		c.proxyPort = settings.MixedPort
 	} else if settings.Mode == model.ModeTUNAndProxy {
@@ -70,8 +98,9 @@ func (c *Controller) pollService(ctx context.Context, svcRunning bool, read func
 	checkCore := c.usingServiceCore && c.state == model.StateConnected && !c.shuttingDown
 	session := c.sessionID
 	checkDPI := c.usingServiceDPI
+	checkGuard := c.serviceGuard || c.servicePending
 	c.mu.Unlock()
-	if !checkCore && !checkDPI && !svcRunning {
+	if !checkCore && !checkDPI && !svcRunning && !checkGuard {
 		return nil
 	}
 
@@ -87,6 +116,23 @@ func (c *Controller) pollService(ctx context.Context, svcRunning bool, read func
 	}
 	if checkCore {
 		c.observeService(ctx, session, start, ds, err)
+	} else if checkGuard || (err == nil && ds != nil) {
+		c.mu.Lock()
+		if c.sessionID == session && !c.shuttingDown && !c.usingServiceCore && (c.state == model.StateError || c.state == model.StateDisconnected) && !start.Before(c.lastServiceCheck) {
+			c.lastServiceCheck = start
+			if err != nil || ds == nil {
+				c.servicePending = true
+				c.mu.Unlock()
+				return nil
+			}
+			c.serviceGuard = ds.KillSwitchActive
+			c.servicePending = ds.Running
+			if (ds.KillSwitchActive || ds.Running) && c.state == model.StateDisconnected {
+				c.state = model.StateError
+				c.lastError = unconfirmedCore
+			}
+		}
+		c.mu.Unlock()
 	}
 	if err != nil || ds == nil || (!checkDPI && !ds.DPI.Running) {
 		return nil
@@ -114,9 +160,18 @@ func (c *Controller) observeService(ctx context.Context, session uint64, start t
 		c.mu.Unlock()
 		return
 	}
+	recovering := c.coreWarning != ""
+	c.serviceGuard = ds.KillSwitchActive
+	c.servicePending = false
 	c.coreWarning = ""
+	if ds.Running && c.protectionExpected && !ds.KillSwitchActive {
+		c.coreWarning = "Защита Kill Switch недоступна"
+		c.resetExitIPLocked()
+	}
 	if !ds.Running {
 		c.state = model.StateStopping
+	} else if recovering && c.coreWarning == "" && c.failover.worker != nil && c.failover.worker.session != session {
+		c.refreshFailoverLocked()
 	}
 	c.mu.Unlock()
 	if !ds.Running {
@@ -133,8 +188,12 @@ func (c *Controller) observeService(ctx context.Context, session uint64, start t
 
 func (c *Controller) serviceStopFailed(err error) error {
 	c.mu.Lock()
-	c.state = model.StateConnected
-	c.coreWarning = unconfirmedCore
+	if c.usingServiceCore {
+		c.state = model.StateConnected
+		c.coreWarning = unconfirmedCore
+	} else {
+		c.state = model.StateError
+	}
 	c.lastError = err.Error()
 	c.mu.Unlock()
 	c.localRunner.AppendLog("warn", "client", err.Error())
@@ -153,6 +212,8 @@ func (c *Controller) endSessionLocked(ctx context.Context, cause error) error {
 	c.startedAt = nil
 	c.traffic = model.TrafficSample{}
 	c.usingServiceCore = false
+	c.protectionExpected = false
+	c.stopFailoverLocked()
 	c.coreWarning = ""
 	c.proxyWarning = ""
 	c.state = model.StateDisconnected

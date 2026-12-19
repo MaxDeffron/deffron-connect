@@ -1,13 +1,23 @@
 import React, { useState } from 'react';
-import { useI18n } from '../i18n';
+import { localizeError, useI18n } from '../i18n';
 import { api, type SettingsPatch } from '../api/client';
-import { AppSettings, DomainStrategy, RuntimeStatus } from '../types/api';
+import { AppSettings, DomainStrategy, FailoverSettings, Profile, RuntimeStatus } from '../types/api';
 import { WindowCloseSetting } from './WindowClose';
-import { IconSliders } from './Icons';
+import { IconShield, IconSliders } from './Icons';
+import { failoverModes } from '../connection';
+import { PriorityList } from './PriorityList';
+
+const modeHints = {
+  smart: 'Сначала ищет сервер в той же стране, затем в других.',
+  same_country: 'Ждёт доступного сервера в той же стране.',
+  priority: 'Использует только серверы из списка активного профиля, по порядку.',
+  manual: 'Вы сами выбираете другой сервер при сбое.',
+} as const;
 
 interface Props {
   settings: AppSettings;
   status: RuntimeStatus;
+  profiles: Profile[];
   onRefreshAll: () => Promise<void>;
   onNotify: (msg: string) => void;
   onGoRules?: (filter?: 'all' | 'dpi' | 'direct' | 'vpn' | 'block') => void;
@@ -20,13 +30,20 @@ type Draft = Omit<SettingsPatch, 'mixed_port' | 'mtu'> & {
   cidrs?: string;
 };
 
-export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, onNotify, onGoRules }) => {
+export const SettingsTab: React.FC<Props> = ({ settings, status, profiles, onRefreshAll, onNotify, onGoRules }) => {
   const { t } = useI18n();
   // Keep only edits here. A refresh can update untouched fields without discarding drafts.
   const [draft, setDraft] = useState<Draft>({});
   const [saving, setSaving] = useState<'settings' | 'startup' | null>(null);
   const form = { ...settings, ...draft, openvpn: { ...settings.openvpn, ...draft.openvpn } };
   const proxyOnly = settings.mode === 'system_proxy';
+  const profile = profiles.find(item => item.id === status.active_profile_id);
+  const failover = { ...settings.failover, ...draft.failover };
+  const setFailover = (changes: Partial<FailoverSettings>) => {
+    setDraft({ ...draft, failover: { ...draft.failover, ...changes } });
+  };
+  const mode = failover.mode ?? 'smart';
+  const dirty = Object.keys(draft).length > 0;
   const port = Number(form.mixed_port);
   const invalidPort = !Number.isInteger(port) || port < 1024 || port > 65535;
   const portError = invalidPort ? t('Укажите разные порты от 1024 до 65535')
@@ -91,7 +108,62 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+    <div className="settings-page">
+      <div className="panel protection-panel">
+        <div className="row panel-title"><IconShield size={15} />{t('Защита соединения')}</div>
+        <ToggleRow
+          title={t('Kill Switch')}
+          desc={proxyOnly ? t('Доступно только в режимах TUN и TUN + прокси.')
+            : [t('При сбое туннеля блокирует выход в интернет вне исключений. Действует на весь ПК и может прервать работу другого VPN. Чтобы снять блокировку, нажмите «Отключить».'),
+              t('При остановке службы Windows блокировка снимается.')].join(' ')}
+          disabled={proxyOnly}
+          checked={!proxyOnly && form.kill_switch !== false}
+          onChange={kill_switch => setDraft({ ...draft, kill_switch })}
+        />
+        {!proxyOnly && form.kill_switch !== false && form.openvpn.enabled && (
+          <div className="text-sub">{t('Kill Switch может заблокировать нераспознанный корпоративный адаптер, например Wintun.')}</div>
+        )}
+        <div className="between">
+          <div>
+            <label htmlFor="failover-mode">{t('Смена сервера при сбое')}</label>
+            <div className="text-muted" id="failover-hint">{t(modeHints[mode])}</div>
+          </div>
+          <select className="select" id="failover-mode" aria-describedby="failover-hint" value={mode}
+            onChange={e => setFailover({ mode: e.target.value as FailoverSettings['mode'] })}>
+            {Object.entries(failoverModes).map(([key, label]) => <option key={key} value={key}>{t(label)}</option>)}
+          </select>
+        </div>
+        {mode === 'priority' && (profile ? (
+          <PriorityList profile={profile}
+            order={draft.failover?.priority?.[profile.id] ?? settings.failover?.priority?.[profile.id] ?? []}
+            onChange={order => setFailover({ priority: { ...draft.failover?.priority, [profile.id]: order } })}
+          />
+        ) : <div className="text-muted">{t('Активируйте профиль в разделе «Подписки».')}</div>)}
+        <div className="grid-3 failover-options">
+          <ToggleRow
+            title={t('Фоновая проверка')}
+            desc={t('Проверять текущий сервер раз в 90 секунд.')}
+            disabled={mode === 'manual'}
+            checked={mode !== 'manual' && !!failover.background_checks}
+            onChange={background_checks => setFailover({ background_checks })}
+          />
+          <ToggleRow
+            title={t('Автовозврат')}
+            desc={mode === 'priority' ? t('Дополнительно проверять и возвращать выбранный сервер, даже если его нет в списке.')
+              : t('Дополнительно проверять выбранный сервер и возвращаться к нему.')}
+            checked={mode !== 'manual' && !!failover.auto_return}
+            disabled={mode === 'manual'}
+            onChange={auto_return => setFailover({ auto_return })}
+          />
+          <ToggleRow
+            title={t('Уведомления')}
+            desc={t('Сообщать о смене сервера в приложении.')}
+            disabled={mode === 'manual'}
+            checked={mode !== 'manual' && failover.notify !== false}
+            onChange={notify => setFailover({ notify })}
+          />
+        </div>
+      </div>
       <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="between">
           <div>
@@ -207,6 +279,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
           </div>
         </div>
 
+        {status.service.message && <div className="text-sub">{localizeError(status.service.message)}</div>}
         <div className="grid-2">
           <ToggleRow
             title={t('Открывать приложение при входе в Windows')}
@@ -352,11 +425,12 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
           />
         </div>
 
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
-          <button className="btn btn-primary" disabled={!!saving || !!portError || !Object.keys(draft).length} onClick={handleSave}>
-            {saving === 'settings' ? t('Сохранение…') : t('Сохранить настройки')}
-          </button>
-        </div>
+      </div>
+      <div className="row settings-actions" data-dirty={dirty}>
+        {dirty && <span className="text-sub">{t('Есть несохранённые изменения')}</span>}
+        <button className="btn btn-primary" disabled={!!saving || !!portError || !dirty} onClick={handleSave}>
+          {saving === 'settings' ? t('Сохранение…') : t('Сохранить настройки')}
+        </button>
       </div>
     </div>
   );

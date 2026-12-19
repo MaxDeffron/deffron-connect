@@ -37,19 +37,22 @@ type request struct {
 }
 
 type response struct {
-	Error  string                `json:"error,omitempty"`
-	PID    int                   `json:"pid,omitempty"`
-	Status *DaemonStatusResponse `json:"status,omitempty"`
-	Heal   *netguard.HealReport  `json:"heal,omitempty"`
+	// Missing on a transport error. Never infer a successful release from a broken pipe.
+	KillSwitchActive *bool                 `json:"kill_switch_active,omitempty"`
+	Error            string                `json:"error,omitempty"`
+	PID              int                   `json:"pid,omitempty"`
+	Status           *DaemonStatusResponse `json:"status,omitempty"`
+	Heal             *netguard.HealReport  `json:"heal,omitempty"`
 }
 
 type DaemonStatusResponse struct {
-	Running        bool              `json:"running"`
-	StartedAtUnix  int64             `json:"started_at_unix,omitempty"`
-	LastError      string            `json:"last_error,omitempty"`
-	SingBoxVersion string            `json:"sing_box_version"`
-	DPI            model.DPILiveInfo `json:"dpi"`
-	RecentLogs     []model.LogEntry  `json:"recent_logs"`
+	KillSwitchActive bool              `json:"kill_switch_active"`
+	Running          bool              `json:"running"`
+	StartedAtUnix    int64             `json:"started_at_unix,omitempty"`
+	LastError        string            `json:"last_error,omitempty"`
+	SingBoxVersion   string            `json:"sing_box_version"`
+	DPI              model.DPILiveInfo `json:"dpi"`
+	RecentLogs       []model.LogEntry  `json:"recent_logs"`
 }
 
 func writeFrame(w io.Writer, value any) error {

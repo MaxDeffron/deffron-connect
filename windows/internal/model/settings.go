@@ -97,29 +97,31 @@ type DPISettings struct {
 
 // AppSettings хранит все типизированные настройки клиента.
 type AppSettings struct {
-	Mode                  TunnelMode     `json:"mode"`
-	MixedPort             uint16         `json:"mixed_port"`
-	ClashAPIPort          uint16         `json:"clash_api_port"`
-	ClashAPISecret        string         `json:"clash_api_secret"`
-	TunName               string         `json:"tun_name"`
-	MTU                   uint32         `json:"mtu"`
-	StrictRoute           bool           `json:"strict_route"`
-	RemoteDNS             string         `json:"remote_dns"`
-	DirectDNS             string         `json:"direct_dns"`
-	EnableFakeDNS         bool           `json:"enable_fake_dns"`
-	DomainStrategy        DomainStrategy `json:"domain_strategy"`
-	TLSTricks             bool           `json:"tls_tricks"`
-	BypassLAN             bool           `json:"bypass_lan"`
-	BlockWebRTC           bool           `json:"block_webrtc"`
-	DirectRu              bool           `json:"direct_ru"`
-	BlockForeignRuMirrors bool           `json:"block_foreign_ru_mirrors"`
-	LogLevel              string         `json:"log_level"`
-	LatencyTestURL        string         `json:"latency_test_url"`
-	UseService            bool           `json:"use_service"`
-	LaunchOnStartup       bool           `json:"launch_on_startup"`
-	ServiceAutostart      bool           `json:"service_autostart"`
-	DryRunMode            bool           `json:"dry_run_mode"`
-	DeviceHWID            string         `json:"device_hwid,omitempty"`
+	KillSwitch            bool             `json:"kill_switch"`
+	Failover              FailoverSettings `json:"failover"`
+	Mode                  TunnelMode       `json:"mode"`
+	MixedPort             uint16           `json:"mixed_port"`
+	ClashAPIPort          uint16           `json:"clash_api_port"`
+	ClashAPISecret        string           `json:"clash_api_secret"`
+	TunName               string           `json:"tun_name"`
+	MTU                   uint32           `json:"mtu"`
+	StrictRoute           bool             `json:"strict_route"`
+	RemoteDNS             string           `json:"remote_dns"`
+	DirectDNS             string           `json:"direct_dns"`
+	EnableFakeDNS         bool             `json:"enable_fake_dns"`
+	DomainStrategy        DomainStrategy   `json:"domain_strategy"`
+	TLSTricks             bool             `json:"tls_tricks"`
+	BypassLAN             bool             `json:"bypass_lan"`
+	BlockWebRTC           bool             `json:"block_webrtc"`
+	DirectRu              bool             `json:"direct_ru"`
+	BlockForeignRuMirrors bool             `json:"block_foreign_ru_mirrors"`
+	LogLevel              string           `json:"log_level"`
+	LatencyTestURL        string           `json:"latency_test_url"`
+	UseService            bool             `json:"use_service"`
+	LaunchOnStartup       bool             `json:"launch_on_startup"`
+	ServiceAutostart      bool             `json:"service_autostart"`
+	DryRunMode            bool             `json:"dry_run_mode"`
+	DeviceHWID            string           `json:"device_hwid,omitempty"`
 
 	OpenVPN       OpenVPNSettings `json:"openvpn"`
 	PerApp        PerAppSettings  `json:"per_app"`
@@ -131,6 +133,8 @@ type AppSettings struct {
 // DefaultSettings возвращает дефолтные настройки клиента.
 func DefaultSettings() AppSettings {
 	return AppSettings{
+		KillSwitch:            true,
+		Failover:              DefaultFailoverSettings(),
 		Mode:                  ModeTUN,
 		MixedPort:             20808,
 		ClashAPIPort:          29090,

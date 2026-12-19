@@ -15,6 +15,7 @@ func (c *Controller) startStreamsLocked() {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c.streamCancel = cancel
+	c.startFailoverLocked(ctx)
 
 	go c.pollTrafficLoop(ctx)
 	go c.streamLogsLoop(ctx)
@@ -36,7 +37,7 @@ func (c *Controller) pollTrafficLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			_, upTot, downTot, err := c.clash().GetConnections(ctx)
+			conns, upTot, downTot, err := c.clash().GetConnections(ctx)
 			if err != nil {
 				// A failed traffic sample alone does not prove a core exit.
 				// Ask the daemon even if dashboard polling is suspended.
@@ -78,6 +79,7 @@ func (c *Controller) pollTrafficLoop(ctx context.Context) {
 				UpTotal:   upTot,
 				DownTotal: downTot,
 			}
+			c.observeFailoverTrafficLocked(conns)
 			c.mu.Unlock()
 		}
 	}
@@ -94,6 +96,7 @@ func (c *Controller) streamLogsLoop(ctx context.Context) {
 		lvl := c.store.GetSettings().LogLevel
 		_ = c.clash().StreamLogs(ctx, lvl, func(level, msg string) {
 			c.localRunner.AppendLog(level, "core", msg)
+			c.signalFailover(ctx, level, msg)
 		})
 
 		select {

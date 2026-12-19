@@ -6,10 +6,34 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"strings"
 
 	"myvpn/internal/configgen"
 	"myvpn/internal/model"
 )
+
+// Stale tags can outlive a subscription refresh. The selector intersects
+// saved priorities with the current profile before considering candidates.
+func validateProtection(s model.AppSettings) error {
+	switch s.Failover.Mode {
+	case "smart", "same_country", "priority", "manual":
+	default:
+		return errors.New("Неверный режим резервного переключения")
+	}
+	for id, order := range s.Failover.Priority {
+		seen := make(map[string]bool)
+		if strings.TrimSpace(id) == "" {
+			return errors.New("Проверьте список резервных серверов")
+		}
+		for _, tag := range order {
+			if strings.TrimSpace(tag) == "" || tag == configgen.TagAutoBest || seen[tag] {
+				return errors.New("Проверьте список резервных серверов")
+			}
+			seen[tag] = true
+		}
+	}
+	return s.ValidateTunnelDNS()
+}
 
 func validPorts(settings model.AppSettings) bool {
 	mixed, api := settings.MixedPort, settings.ClashAPIPort
@@ -40,6 +64,9 @@ func (c *Controller) changeSettings(ctx context.Context, edit func(*model.AppSet
 	if next.Mode != model.ModeTUN && next.Mode != model.ModeTUNAndProxy && next.Mode != model.ModeSystemProxy {
 		return http.StatusBadRequest, fmt.Errorf("укажите режим подключения")
 	}
+	if err := validateProtection(next); err != nil {
+		return http.StatusBadRequest, err
+	}
 	if next.DirectDNS != prev.DirectDNS {
 		if _, err := configgen.DirectDNSServer(next.DirectDNS); err != nil {
 			return http.StatusBadRequest, err
@@ -50,6 +77,7 @@ func (c *Controller) changeSettings(ctx context.Context, edit func(*model.AppSet
 	}
 	c.mu.Lock()
 	active := c.state == model.StateConnected || c.usingServiceCore
+	guarded := c.serviceGuard || c.servicePending
 	stopping := c.shuttingDown
 	c.mu.Unlock()
 	if stopping {
@@ -57,7 +85,10 @@ func (c *Controller) changeSettings(ctx context.Context, edit func(*model.AppSet
 	}
 	// Only the start/stop operations can change runtime DPI ownership.
 	next.DPI.Enabled = prev.DPI.Enabled
-	if next.DryRunMode && (active || c.ownsDPI()) {
+	if guarded && !active && !next.ProtectTunnel() {
+		return http.StatusConflict, errors.New("Сначала снимите блокировку Kill Switch")
+	}
+	if next.DryRunMode && (active || c.ownsDPI() || guarded) {
 		return http.StatusConflict, fmt.Errorf("перед включением Dry Run отключите VPN и DPI")
 	}
 	if reflect.DeepEqual(prev, next) {
@@ -81,7 +112,16 @@ func (c *Controller) changeSettings(ctx context.Context, edit func(*model.AppSet
 	next = c.store.GetSettings()
 	prev.LaunchOnStartup = next.LaunchOnStartup
 	prev.ServiceAutostart = next.ServiceAutostart
-	if reflect.DeepEqual(prev, next) {
+	// Failover runs in the controller. Updating its policy, including the
+	// notification preference, never needs to replace the TUN interface.
+	routingBefore := prev
+	routingBefore.Failover = next.Failover
+	if reflect.DeepEqual(routingBefore, next) {
+		if !reflect.DeepEqual(prev.Failover, next.Failover) {
+			c.mu.Lock()
+			c.refreshFailoverLocked()
+			c.mu.Unlock()
+		}
 		return http.StatusOK, nil
 	}
 	reloadDPI := (!reflect.DeepEqual(prev.DPI, next.DPI) || !reflect.DeepEqual(prev.RuleOverrides, next.RuleOverrides) || prev.DirectDNS != next.DirectDNS) && c.ownsDPI()

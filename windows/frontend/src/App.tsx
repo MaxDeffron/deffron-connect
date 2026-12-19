@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { localizeError, useI18n, type MessageKey } from './i18n';
 import { api } from './api/client';
+import { connectionView } from './connection';
 import { APP_VERSION, applyBrandToDocument } from './brand/brandConfig';
 import { BrandSidebarLogo } from './brand/BrandVisuals';
 import { AppsTab } from './components/AppsTab';
@@ -52,7 +53,7 @@ export const App: React.FC = () => {
   const [status, setStatus] = useState<RuntimeStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [profiles, setProfiles] = useState<Profile[]>([]);
-  const [notice, setNotice] = useState('');
+  const [notice, setNotice] = useState<{ text: string; profile?: string }>();
   const [dismissedRecovery, setDismissedRecovery] = useState<string>();
   const [resetOpen, setResetOpen] = useState(false);
   const [debugBundle, setDebugBundle] = useState<string | null>(null);
@@ -62,10 +63,26 @@ export const App: React.FC = () => {
     localStorage.setItem('myvpn-theme', theme);
   }, [theme]);
 
-  const notify = (msg: string) => {
-    setNotice(msg);
-    setTimeout(() => setNotice((cur) => (cur === msg ? '' : cur)), 4500);
-  };
+  const noticeTimer = useRef<number>();
+  const notify = useCallback((text: string, profile?: string) => {
+    clearTimeout(noticeTimer.current);
+    setNotice({ text, profile });
+    noticeTimer.current = window.setTimeout(() => setNotice(undefined), 4500);
+  }, []);
+  useEffect(() => () => clearTimeout(noticeTimer.current), []);
+
+  // Record disabled and initial events too, so enabling notices or changing profiles never replays them.
+  const lastSwitch = useRef<{ profile: string; sequence: number }>();
+  useEffect(() => {
+    if (!status || !settings) return;
+    const previous = lastSwitch.current;
+    const profile = status.active_profile_id;
+    const { sequence = 0, from, to } = status.failover ?? {};
+    lastSwitch.current = { profile, sequence };
+    if (!previous || previous.profile !== profile || sequence <= previous.sequence
+      || status.state !== 'connected' || !from || !to || from === to || settings.failover?.notify === false) return;
+    notify(t('Сервер автоматически изменён с «{from}» на «{to}»', { from, to }), profile);
+  }, [status, settings, notify, t]);
 
   const handleGoRules = (flt?: RulesFilter) => {
     setRulesFilter(flt || 'all');
@@ -131,24 +148,13 @@ export const App: React.FC = () => {
     return <div style={{ padding: 24 }} className="text-sub">{t('Инициализация клиента…')}</div>;
   }
 
-  const isConnected = status.state === 'connected';
-  const warning = Boolean(status.core_warning || status.proxy_warning);
-  const dotClass =
-    warning
-      ? 'status-dot pending'
-      : status.state === 'connected'
-      ? 'status-dot online'
-      : status.state === 'connecting' || status.state === 'stopping'
-      ? 'status-dot pending'
-      : status.state === 'error'
-      ? 'status-dot error'
-      : 'status-dot';
+  const { connected: isConnected, warning, detail, blocked, uncertain, dotClass } = connectionView(status);
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand-bar">
-          <BrandSidebarLogo theme={theme} state={status.state} />
+          <BrandSidebarLogo theme={theme} state={warning ? 'disconnected' : status.state} />
           <span className="badge mono" title={APP_VERSION}>{APP_VERSION}</span>
         </div>
 
@@ -270,7 +276,7 @@ export const App: React.FC = () => {
                   aria-pressed={locale === code}
                   onClick={() => {
                     setLocale(code);
-                    if (code !== locale) setNotice('');
+                    if (code !== locale) setNotice(undefined);
                   }}
                 >
                   {code.toUpperCase()}
@@ -287,8 +293,20 @@ export const App: React.FC = () => {
           </div>
         </header>
 
-        {(warning || settings.mode === 'system_proxy') && (
-          <div className="network-warnings">
+        {(blocked || uncertain || status.core_warning || status.proxy_warning || settings.mode === 'system_proxy') && (
+          <div className="network-warnings" data-blocked={!!blocked}>
+            {(blocked || uncertain) && (
+              <div className="between" role="alert">
+                <span>
+                  {uncertain ? t('Служба не подтвердила состояние Kill Switch. Трафик может быть заблокирован.')
+                    : t('Kill Switch блокирует трафик VPN. Приложения без точного исключения могут временно потерять прямой доступ.')}
+                  {blocked && settings.kill_switch === false && ' ' + t('Чтобы восстановить доступ, нажмите «Отключить и снять блокировку».')}
+                </span>
+                {tab !== 'dashboard' && (
+                  <button className="btn btn-sm" onClick={() => setTab('dashboard')}>{t('Открыть подключение')}</button>
+                )}
+              </div>
+            )}
             {status.core_warning && <div role="alert">{localizeError(status.core_warning)}</div>}
             {status.proxy_warning && <div role="alert">{localizeError(status.proxy_warning)}</div>}
             {settings.mode === 'system_proxy' && (
@@ -305,9 +323,9 @@ export const App: React.FC = () => {
               </button>
             </div>
           )}
-          {notice && (
-            <div className="notice-bar">
-              <span>{notice}</span>
+          {notice && (!notice.profile || (isConnected && notice.profile === status.active_profile_id && status.failover?.to)) && (
+            <div className="notice-bar" role="status">
+              <span>{notice.text}</span>
             </div>
           )}
 
@@ -369,6 +387,7 @@ export const App: React.FC = () => {
           )}
           {tab === 'settings' && (
             <SettingsTab
+              profiles={profiles}
               settings={settings}
               status={status}
               onRefreshAll={refreshAll}
@@ -383,7 +402,7 @@ export const App: React.FC = () => {
         <div className="row" style={{ gap: 14 }}>
           <span className="row" style={{ gap: 6 }}>
             <span className={dotClass} />
-            <span>{status.core_warning ? t('Состояние VPN неизвестно')
+            <span>{detail ? t(detail)
               : isConnected && settings.mode === 'system_proxy' ? t('Системный прокси включён')
               : isConnected ? t('Туннель активен') : t('VPN откл.')}</span>
           </span>
@@ -409,6 +428,7 @@ export const App: React.FC = () => {
       {debugBundle !== null && <DebugModal bundle={debugBundle} onClose={() => setDebugBundle(null)} />}
       {resetOpen && (
         <ResetDialog
+          killSwitchActive={status.kill_switch_active || uncertain}
           onClose={() => setResetOpen(false)}
           onConfirm={() => {
             setResetOpen(false);

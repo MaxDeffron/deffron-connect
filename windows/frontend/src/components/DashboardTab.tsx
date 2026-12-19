@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { localizeError, useI18n } from '../i18n';
 import { api, formatBytes, formatSpeed, maskAddress, type SettingsPatch } from '../api/client';
+import { connectionView, failoverModes } from '../connection';
 import { BrandStatusEmblem } from '../brand/BrandVisuals';
 import { AppSettings, ExternalIPInfo, Profile, RuntimeStatus, TunnelMode } from '../types/api';
 import { IconEye, IconEyeOff, IconGlobe, IconPlus, IconPower, IconRefresh } from './Icons';
@@ -17,13 +18,13 @@ interface Props {
   onGoDPI: () => void;
 }
 
-type IPCheck = 'idle' | 'automatic' | 'manual' | 'failed' | ExternalIPInfo;
+type IPCheck = 'idle' | 'checking' | 'failed' | ExternalIPInfo;
 
 function ExternalIPControl({ via }: { via: 'vpn' | 'direct' | null }) {
   const { t } = useI18n();
-  const [check, setCheck] = useState<IPCheck>(via === 'vpn' ? 'automatic' : 'idle');
+  const [check, setCheck] = useState<IPCheck>('idle');
   const [revealed, setRevealed] = useState(false);
-  const checking = check === 'automatic' || check === 'manual';
+  const checking = check === 'checking';
   const info = typeof check === 'object' ? check : null;
 
   useEffect(() => {
@@ -38,17 +39,13 @@ function ExternalIPControl({ via }: { via: 'vpn' | 'direct' | null }) {
         if (!controller.signal.aborted) setCheck('failed');
       }
     };
-    const timer = check === 'automatic' ? setTimeout(request, 650) : undefined;
-    if (check === 'manual') void request();
-    return () => {
-      clearTimeout(timer);
-      controller.abort();
-    };
-  }, [via, check, checking]);
+    void request();
+    return () => controller.abort();
+  }, [via, checking]);
 
   const refresh = () => {
     setRevealed(false);
-    setCheck('manual');
+    setCheck('checking');
   };
 
   const hint = via === 'vpn'
@@ -68,7 +65,8 @@ function ExternalIPControl({ via }: { via: 'vpn' | 'direct' | null }) {
         onClick={info ? () => setRevealed(!revealed) : refresh}
       >
         <IconGlobe size={13} />
-        {!via ? t('Проверка IP недоступна') : check === 'idle' ? t('Проверить IP сети') : (
+        {!via ? t('Проверка IP недоступна') : check === 'idle'
+          ? via === 'vpn' ? t('Проверить выходной IP VPN') : t('Проверить IP сети') : (
           <>
             <span>{via === 'vpn' ? t('Выходной IP VPN') : t('IP сети')}</span>
             {info ? (
@@ -115,20 +113,24 @@ export const DashboardTab: React.FC<Props> = ({
   const activeProfile =
     profiles.find((p) => p.id === status.active_profile_id) || profiles[0] || null;
 
-  const isConnected = status.state === 'connected';
+  const {
+    connected: isConnected, warning, detail, needsUnlock, uncertain, dotClass, unconfirmed,
+    preferred, active, switched,
+  } = connectionView(status);
+  const server = (active || preferred) === 'auto' ? t('Автовыбор') : active || preferred;
   const appCount = (settings.per_app.targets || []).filter((target) => target.enabled).length;
   const isTransition = status.state === 'connecting' || status.state === 'stopping';
-  const warning = Boolean(status.core_warning || status.proxy_warning);
-  const ipVia = busy || settings.dry_run_mode || status.core_warning ? null
+  const ipVia = busy || settings.dry_run_mode || needsUnlock || unconfirmed ? null
     : isConnected ? 'vpn' : status.state === 'disconnected' ? 'direct' : null;
   // Remount on route changes so even the first render cannot show the previous address.
   const ipKey = JSON.stringify([
     ipVia, status.started_at, status.active_profile_id, activeProfile?.updated_at,
-    status.selected_node_tag, status.current_resolved || status.selected_node_tag,
+    preferred, active, status.failover?.sequence,
   ]);
 
   const selectNode = async (profileId: string, nodeTag: string) => {
-    if (profileId === status.active_profile_id && nodeTag === status.selected_node_tag) return true;
+    if (profileId === status.active_profile_id && nodeTag === preferred
+      && !status.failover?.to && !['waiting', 'checking'].includes(status.failover?.state)) return true;
     setPendingChanges(n => n + 1);
     try {
       await api.selectNode(profileId, nodeTag);
@@ -174,22 +176,26 @@ export const DashboardTab: React.FC<Props> = ({
     }
   };
 
-  const handleToggleVPN = async () => {
+  const handleToggleVPN = async (disconnect = isConnected) => {
     setPendingChanges(n => n + 1);
     try {
-      if (isConnected) {
-        await api.disconnect();
-        onNotify(settings.mode === 'system_proxy' ? t('Системный прокси отключён') : t('Туннель отключён, настройки сети восстановлены'));
+      if (disconnect) {
+        const result = await api.disconnect();
+        if (result.kill_switch_unknown) onNotify(t('Состояние Kill Switch неизвестно'));
+        else if (result.kill_switch_active) onNotify(t('Не удалось снять блокировку Kill Switch'));
+        else if (needsUnlock || uncertain) onNotify(t('Блокировка снята'));
+        else onNotify(settings.mode === 'system_proxy' ? t('Системный прокси отключён') : t('Туннель отключён, настройки сети восстановлены'));
       } else {
         const connected = await api.connect();
         if (settings.dry_run_mode) onNotify(t('Проверка конфигурации sing-box пройдена'));
-        else if (connected.state === 'connected' && !connected.core_warning && !connected.proxy_warning) {
+        else if (connected.state === 'connected' && !connectionView(connected).warning) {
           onNotify(settings.mode === 'system_proxy' ? t('Системный прокси включён') : t('Туннель запущен'));
         }
       }
       await onRefreshAll();
     } catch (e: any) {
       onNotify(t('Ошибка: {error}', { error: e.message }));
+      await onRefreshAll().catch(() => {});
     } finally {
       setPendingChanges(n => n - 1);
     }
@@ -245,28 +251,16 @@ export const DashboardTab: React.FC<Props> = ({
 
   return (
     <>
-      <div className="panel tunnel-panel" data-state={warning ? 'warning' : status.state}>
+      <div className="panel tunnel-panel" data-state={warning ? 'warning' : status.state} data-blocked={!!needsUnlock}>
         <div className="between tunnel-overview">
           <div className="row" style={{ gap: 12, alignItems: 'center' }}>
             <BrandStatusEmblem theme={theme} state={warning ? 'disconnected' : status.state} />
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
               <div className="row tunnel-summary">
-                <span
-                  className={
-                    warning
-                      ? 'status-dot pending'
-                      : isConnected
-                      ? 'status-dot online'
-                      : isTransition
-                      ? 'status-dot pending'
-                      : status.state === 'error'
-                      ? 'status-dot error'
-                      : 'status-dot'
-                  }
-                />
+                <span className={dotClass} />
                 <span style={{ fontSize: 15, fontWeight: 600 }}>
-                  {status.core_warning
-                    ? t('Состояние VPN неизвестно')
+                  {detail
+                    ? t(detail)
                     : isConnected && status.proxy_warning
                     ? t('Системный прокси недоступен')
                     : isConnected && settings.mode === 'system_proxy'
@@ -281,9 +275,17 @@ export const DashboardTab: React.FC<Props> = ({
                     ? t('Ошибка подключения')
                     : t('Туннель отключён')}
                 </span>
-                <span className="badge server-tag" title={status.current_resolved || status.selected_node_tag}>
-                  {status.current_resolved || status.selected_node_tag || t('нет узла')}
+                <span className="badge server-tag" title={server && [active ? t('Активный сервер') : t('Выбранный сервер'), server].join(' · ')}>
+                  {server || t('нет узла')}
                 </span>
+                {switched && (
+                  <span className="text-sub preferred-server" title={preferred}>
+                    {t('Выбран «{server}»', { server: preferred === 'auto' ? t('Автовыбор') : preferred })}
+                  </span>
+                )}
+                {status.kill_switch_active && isConnected && !uncertain && (
+                  <span className="badge badge-info">{t('Kill Switch')}</span>
+                )}
                 <div className="row">
                   <button
                     className="btn btn-sm"
@@ -314,28 +316,38 @@ export const DashboardTab: React.FC<Props> = ({
           </div>
 
           <div className="row" style={{ gap: 16 }}>
-            <div style={{ textAlign: 'right' }} className="metric">
-              <div className="row" style={{ justifyContent: 'flex-end', gap: 12 }}>
-                <span className="text-sub mono">↑ {formatSpeed(status.traffic.up_bps)}</span>
-                <span style={{ fontWeight: 600 }} className="mono">
-                  ↓ {formatSpeed(status.traffic.down_bps)}
-                </span>
+            {needsUnlock ? (
+              <button className="btn btn-danger" disabled={busy} onClick={() => handleToggleVPN(true)}>
+                {t('Отключить и снять блокировку')}
+              </button>
+            ) : !uncertain && (
+              <div style={{ textAlign: 'right' }} className="metric">
+                <div className="row" style={{ justifyContent: 'flex-end', gap: 12 }}>
+                  <span className="text-sub mono">↑ {formatSpeed(status.traffic.up_bps)}</span>
+                  <span style={{ fontWeight: 600 }} className="mono">
+                    ↓ {formatSpeed(status.traffic.down_bps)}
+                  </span>
+                </div>
+                <div className="text-muted mono" style={{ marginTop: 2 }}>
+                  {t('Сессия')}: ↑ {formatBytes(status.traffic.up_total)} · ↓ {formatBytes(status.traffic.down_total)}
+                </div>
               </div>
-              <div className="text-muted mono" style={{ marginTop: 2 }}>
-                {t('Сессия')}: ↑ {formatBytes(status.traffic.up_total)} · ↓ {formatBytes(status.traffic.down_total)}
-              </div>
-            </div>
+            )}
 
             <button
               className={`btn ${isConnected ? 'btn-danger' : 'btn-primary'}`}
               style={{ height: 34, padding: '0 16px' }}
               disabled={busy || isTransition}
-              onClick={handleToggleVPN}
+              onClick={() => handleToggleVPN()}
             >
               <IconPower size={14} />
               <span>
                 {busy || isTransition
                   ? t('Выполнение…')
+                  : needsUnlock
+                  ? t('Повторить подключение')
+                  : isConnected && uncertain
+                  ? t('Отключить и снять блокировку')
                   : isConnected
                   ? t('Отключить')
                   : settings.dry_run_mode
@@ -414,7 +426,7 @@ export const DashboardTab: React.FC<Props> = ({
         </div>
       </div>
 
-      <div className="panel node-panel" style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
+      <div className="panel node-panel" style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 185 }}>
         <div className="panel-header" style={{ flexWrap: 'wrap' }}>
           <div className="row">
             <span className="panel-title">{t('Узлы подключения')}</span>
@@ -448,7 +460,7 @@ export const DashboardTab: React.FC<Props> = ({
               </button>
             )}
             {activeProfile && (
-              <button className="btn" disabled={pinging} onClick={handlePingAll}>
+              <button className="btn" title={t('Проверить задержку всех серверов вручную')} disabled={pinging} onClick={handlePingAll}>
                 <IconRefresh size={13} />
                 <span>{pinging ? t('Проверка…') : t('Пинг')}</span>
               </button>
@@ -484,20 +496,14 @@ export const DashboardTab: React.FC<Props> = ({
                   onClick={(e) => handleNodeClick('auto', e.detail)}
                 >
                   <td>
-                    <span className={status.selected_node_tag === 'auto' ? 'status-dot online' : 'status-dot'} />
+                    <span className={active === 'auto' ? 'status-dot online' : 'status-dot'} />
                   </td>
-                  <td style={{ fontWeight: 600 }}>
+                  <td colSpan={2} style={{ fontWeight: 600 }}>
                     <div className="row">
-                      <span>{t('Автовыбор по задержке')}</span>
-                      {isConnected && status.current_resolved?.startsWith('auto (') && (
-                        <span className="badge badge-success">
-                          {status.current_resolved.slice(6, -1)}
-                        </span>
-                      )}
+                      <span>{t('Автовыбор сервера')}</span>
+                      <span className="badge badge-info">{t(failoverModes[settings.failover?.mode ?? 'smart'])}</span>
+                      {switched && preferred === 'auto' && <span className="badge">{t('Выбранный')}</span>}
                     </div>
-                  </td>
-                  <td>
-                    <span className="badge badge-info mono">URLTEST</span>
                   </td>
                   <td className="text-muted">{t('Двойной клик для подключения')}</td>
                   <td>
@@ -517,11 +523,13 @@ export const DashboardTab: React.FC<Props> = ({
                       onClick={(e) => handleNodeClick(node.tag, e.detail)}
                     >
                       <td>
-                        <span className={selected ? 'status-dot online' : 'status-dot'} />
+                        <span className={active === node.tag ? 'status-dot online' : 'status-dot'} />
                       </td>
                       <td style={{ fontWeight: selected ? 600 : 400 }}>
                         <div className="between">
                           <span className="node-name" title={node.name}>{node.name}</span>
+                          {switched && selected && <span className="badge">{t('Выбранный')}</span>}
+                          {active === node.tag && !selected && <span className="badge badge-success">{t('Активный')}</span>}
                           {!isConnected && selected && (
                             <button
                               className="btn btn-sm btn-primary"

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -64,7 +65,7 @@ func (c *ClashClient) SelectNode(ctx context.Context, selectorTag, targetTag str
 	return nil
 }
 
-// GetNowNode возвращает имя фактически активной ноды внутри selector / urltest.
+// GetNowNode возвращает имя фактически активной ноды внутри selector.
 func (c *ClashClient) GetNowNode(ctx context.Context, groupTag string) (string, error) {
 	resp, err := c.doReq(ctx, http.MethodGet, "/proxies/"+url.PathEscape(groupTag), nil, nil)
 	if err != nil {
@@ -82,6 +83,10 @@ func (c *ClashClient) GetNowNode(ctx context.Context, groupTag string) (string, 
 	}
 	return data.Now, nil
 }
+
+// ErrDelayFailed distinguishes a failed outbound HTTPS check from a broken
+// control channel, bad API credentials or a missing node.
+var ErrDelayFailed = errors.New("проверка задержки через сервер не удалась")
 
 // TestDelay проверяет реальную задержку (URL-test) конкретной ноды через ядро sing-box.
 func (c *ClashClient) TestDelay(ctx context.Context, nodeTag, testURL string, timeoutMs int) (int, error) {
@@ -101,6 +106,9 @@ func (c *ClashClient) TestDelay(ctx context.Context, nodeTag, testURL string, ti
 		return -1, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusGatewayTimeout || resp.StatusCode == http.StatusServiceUnavailable {
+		return -1, ErrDelayFailed
+	}
 	if resp.StatusCode >= 300 {
 		return -1, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -109,6 +117,9 @@ func (c *ClashClient) TestDelay(ctx context.Context, nodeTag, testURL string, ti
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
 		return -1, err
+	}
+	if res.Delay <= 0 {
+		return -1, errors.New("некорректный ответ API проверки задержки")
 	}
 	return res.Delay, nil
 }

@@ -12,12 +12,15 @@ import (
 
 	"myvpn/internal/dpi"
 	"myvpn/internal/engine"
+	"myvpn/internal/killswitch"
 	"myvpn/internal/netguard"
 )
 
 // The daemon and children use the protected service installation. They never
 // execute files or read recovery instructions from the portable UI directory.
 type Daemon struct {
+	guard      engine.SessionGuard
+	corePath   string
 	owner      string
 	runtimeDir string
 	runner     *engine.Runner
@@ -32,7 +35,9 @@ func newDaemon(root, owner string) *Daemon {
 	runtimeDir := filepath.Join(root, "runtime")
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Daemon{
-		owner: owner, runtimeDir: runtimeDir, ctx: ctx, cancel: cancel,
+		guard:    &killswitch.Guard{},
+		corePath: filepath.Join(root, "bin", "sing-box.exe"),
+		owner:    owner, runtimeDir: runtimeDir, ctx: ctx, cancel: cancel,
 		quitCh:    make(chan struct{}, 1),
 		runner:    engine.NewRunner(filepath.Join(root, "bin", "sing-box.exe"), runtimeDir, nil),
 		dpiRunner: dpi.NewRunner(filepath.Join(root, "bin", "zapret"), runtimeDir),
@@ -59,7 +64,7 @@ func (d *Daemon) serve(pipe *os.File) {
 	}
 	resp, err := d.dispatch(ctx, req)
 	if err != nil {
-		resp = response{Error: err.Error()}
+		resp.Error = err.Error()
 	}
 	_ = writeFrame(pipe, resp)
 	if req.Command == "quit" && err == nil {
@@ -75,6 +80,12 @@ func (d *Daemon) dispatch(ctx context.Context, req request) (response, error) {
 		return result, errors.New("неверные параметры команды")
 	}
 	if req.Command == "status" {
+		// A snapshot during a pending start can report a stopped child and
+		// no guard even though both will be active when the request finishes.
+		if !d.opMu.TryLock() {
+			return result, errors.New("служба выполняет операцию")
+		}
+		defer d.opMu.Unlock()
 		result.Status = d.status()
 		return result, nil
 	}
@@ -87,12 +98,24 @@ func (d *Daemon) dispatch(ctx context.Context, req request) (response, error) {
 	switch req.Command {
 	case "start":
 		cfg, buildErr := req.Core.build(d.runtimeDir)
-		if buildErr != nil {
-			return result, buildErr
+		err = buildErr
+		if err == nil {
+			err = d.runner.ValidateConfig(cfg)
 		}
-		result.PID, err = d.runner.Start(cfg)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err == nil {
+			// Both the allowlisted image path and runtime directory belong
+			// to this protected deployment. They are never taken from IPC.
+			result.PID, err = engine.StartGuarded(d.guard, req.Core.Settings, d.corePath, func() (int, error) {
+				return d.runner.StartValidated(cfg)
+			})
+		}
+		active := d.guard.Active()
+		result.KillSwitchActive = &active
 	case "stop":
-		err = d.runner.Stop()
+		err = errors.Join(d.runner.Stop(), engine.ReleaseGuard(d.guard))
 	case "dpi/start":
 		spec := *req.DPI
 		if err := dpi.ValidateLaunchSpec(spec); err != nil {
@@ -107,14 +130,16 @@ func (d *Daemon) dispatch(ctx context.Context, req request) (response, error) {
 		dry := *req.DryRun
 		report := &netguard.HealReport{Triggered: true, DryRun: dry}
 		if !dry {
-			err = errors.Join(d.runner.Stop(), d.dpiRunner.Stop())
+			err = errors.Join(d.runner.Stop(), engine.ReleaseGuard(d.guard), d.dpiRunner.Stop())
 			report.Actions = []string{"Остановлены дочерние процессы службы"}
 		} else {
 			report.Actions = []string{"[Dry-Run] Остановка дочерних процессов службы"}
 		}
 		result.Heal = report
 	case "quit":
-		// Close the reply before signaling the service loop.
+		if running, _ := d.runner.IsRunning(); running || d.guard.Active() || d.dpiRunner.Status().Running {
+			return result, errors.New("Перед обновлением службы отключите VPN и DPI")
+		}
 	default:
 		return result, errors.New("неизвестная команда службы")
 	}
@@ -128,12 +153,13 @@ func (d *Daemon) status() *DaemonStatusResponse {
 		startedUnix = startedAt.Unix()
 	}
 	return &DaemonStatusResponse{
-		Running:        running,
-		StartedAtUnix:  startedUnix,
-		LastError:      d.runner.LastError(),
-		SingBoxVersion: d.runner.SingBoxVersion(),
-		DPI:            d.dpiRunner.Status(),
-		RecentLogs:     append(d.runner.RecentLogs(), d.dpiRunner.RecentLogs()...),
+		KillSwitchActive: d.guard.Active(),
+		Running:          running,
+		StartedAtUnix:    startedUnix,
+		LastError:        d.runner.LastError(),
+		SingBoxVersion:   d.runner.SingBoxVersion(),
+		DPI:              d.dpiRunner.Status(),
+		RecentLogs:       append(d.runner.RecentLogs(), d.dpiRunner.RecentLogs()...),
 	}
 }
 
@@ -145,6 +171,7 @@ func (d *Daemon) shutdown() {
 		d.opMu.Lock()
 		defer d.opMu.Unlock()
 		_ = d.runner.Stop()
+		_ = engine.ReleaseGuard(d.guard)
 		_ = d.dpiRunner.Stop()
 	}()
 	select {

@@ -42,6 +42,8 @@ func BuildSafeDebugBundle(in BundleInput) string {
 	if !s.DryRunMode {
 		fmt.Fprintf(&b, "- **Windows Service** installed=%t, running=%t, app_is_admin=%t\n",
 			st.Service.Installed, st.Service.Running, st.Service.IsAdmin)
+		fmt.Fprintf(&b, "- **Kill Switch** armed=%t | **Failover** %s\n", st.KillSwitchActive,
+			known(st.Failover.State, "idle", "checking", "switching", "waiting", "switched"))
 		fmt.Fprintf(&b, "- **OpenVPN** enabled=%t, adapter_up=%t, routes=%d, dns_servers=%d\n",
 			s.OpenVPN.Enabled, st.OpenVPN.AdapterUp, st.OpenVPN.RoutesCount, len(st.OpenVPN.DNSServers))
 		fmt.Fprintf(&b, "- **DPI** enabled=%t, available=%t, running=%t, error=%t\n",
@@ -114,6 +116,10 @@ func configErrorSummary(err error) string {
 // правила, имена профилей и секреты, а в будущих версиях могут появиться новые поля.
 func settingsSummary(s model.AppSettings) map[string]any {
 	return map[string]any{
+		"kill_switch":              s.KillSwitch,
+		"failover_mode":            known(s.Failover.Mode, "smart", "same_country", "priority", "manual"),
+		"active_server_checks":     s.Failover.BackgroundChecks,
+		"auto_return":              s.Failover.AutoReturn,
 		"mixed_port":               s.MixedPort,
 		"clash_api_port":           s.ClashAPIPort,
 		"clash_auth":               s.ClashAPISecret != "",

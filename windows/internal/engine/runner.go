@@ -130,13 +130,10 @@ func (r *Runner) validateConfig(configBytes []byte, timeout time.Duration) error
 	return nil
 }
 
-// Start валидирует конфиг и запускает sing-box.exe внутри защищённого Windows Job Object.
-func (r *Runner) Start(configBytes []byte) (int, error) {
-	// Оставляем время на перезапуск в пределах 8-секундного запроса к службе.
-	if err := r.validateConfig(configBytes, 5*time.Second); err != nil {
-		return 0, err
-	}
-
+// StartValidated replaces the core under the caller's operation lock.
+// ValidateConfig must succeed on these bytes before the caller updates
+// the session guard. A validation failure leaves both old resources intact.
+func (r *Runner) StartValidated(configBytes []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 

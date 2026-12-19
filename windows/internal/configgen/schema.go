@@ -110,6 +110,7 @@ type ExperimentalConfig struct {
 type CacheFileConfig struct {
 	Enabled     bool   `json:"enabled"`
 	Path        string `json:"path,omitempty"`
+	CacheID     string `json:"cache_id,omitempty"`
 	StoreFakeIP bool   `json:"store_fakeip,omitempty"`
 }
 
