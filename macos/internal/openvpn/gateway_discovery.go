@@ -3,6 +3,7 @@ package openvpn
 import (
 	"context"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -14,20 +15,19 @@ import (
 )
 
 var (
-	ovpnRemoteLineRe = regexp.MustCompile(`(?im)^\s*remote\s+([a-zA-Z0-9._-]+)(?:\s+\d+)?`)
-	jsonServerHostRe = regexp.MustCompile(`"(?:serverHost|hostname|host)"\s*:\s*"([a-zA-Z0-9._-]+)"`)
+	ovpnRemoteLineRe = regexp.MustCompile(`(?im)^\s*remote\s+([a-zA-Z0-9._:\[\]-]+)(?:\s+\d+)?`)
+	jsonServerHostRe = regexp.MustCompile(`"(?:serverHost|hostname|host)"\s*:\s*"([a-zA-Z0-9._:\[\]-]+)"`)
 	gatewayIPCache   sync.Map
 )
 
-// DiscoverGatewayIPs находит адреса серверов OpenVPN (из поля настроек и локальных профилей OpenVPN Connect / Tunnelblick на macOS)
-// и резолвит их в IPv4 /32, чтобы исключить их из маршрутов нашего utun ещё до старта OpenVPN!
+// Use the OS resolver for corporate OpenVPN hosts, including private zones.
+// Limit the complete discovery pass so shutdown and reconnect stay responsive.
 func DiscoverGatewayIPs(settings model.AppSettings) []string {
-	hosts := DiscoverGatewayHosts(settings)
+	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+	defer cancel()
 	var ips []string
-	for _, h := range hosts {
-		for _, ip := range resolveHostIPv4Cached(h) {
-			ips = append(ips, ip+"/32")
-		}
+	for _, host := range DiscoverGatewayHosts(settings) {
+		ips = append(ips, resolveGateway(ctx, host, time.Now(), net.DefaultResolver.LookupNetIP)...)
 	}
 	return uniqueSortedStrings(ips)
 }
@@ -93,46 +93,77 @@ func DiscoverGatewayHosts(settings model.AppSettings) []string {
 }
 
 func cleanHost(raw string) string {
-	s := strings.TrimSpace(raw)
+	s := strings.ToLower(strings.TrimSpace(raw))
 	s = strings.TrimPrefix(strings.TrimPrefix(s, "https://"), "http://")
-	if idx := strings.Index(s, ":"); idx != -1 {
-		s = s[:idx]
+	s, _, _ = strings.Cut(s, "/")
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
 	}
-	if idx := strings.Index(s, "/"); idx != -1 {
-		s = s[:idx]
+	s = strings.Trim(s, "[]")
+	if addr, err := netip.ParseAddr(s); err == nil {
+		if !usableGateway(addr) {
+			return ""
+		}
+		return addr.Unmap().String()
 	}
-	if s == "" || s == "localhost" || s == "127.0.0.1" || s == "0.0.0.0" {
+	if s == "" || s == "localhost" || strings.ContainsAny(s, "@[]:?#") {
 		return ""
 	}
-	return strings.ToLower(s)
+	return s
 }
 
-func resolveHostIPv4Cached(host string) []string {
-	if ip := net.ParseIP(host); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			return []string{ip4.String()}
-		}
-		return nil
-	}
-	if cached, ok := gatewayIPCache.Load(host); ok {
-		return cached.([]string)
-	}
+func usableGateway(ip netip.Addr) bool {
+	return ip.IsValid() && ip.Zone() == "" && ip.Unmap().IsGlobalUnicast()
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-	defer cancel()
-	addrs, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
-	if err != nil || len(addrs) == 0 {
+type gatewayEntry struct {
+	prefixes []string
+	expires  time.Time
+}
+
+func resolveGateway(ctx context.Context, host string, now time.Time, lookup func(context.Context, string, string) ([]netip.Addr, error)) []string {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !usableGateway(ip) {
+			return nil
+		}
+		ip = ip.Unmap()
+		return []string{netip.PrefixFrom(ip, ip.BitLen()).String()}
+	}
+	if v, ok := gatewayIPCache.Load(host); ok {
+		entry := v.(gatewayEntry)
+		if now.Before(entry.expires) {
+			return entry.prefixes
+		}
+	}
+	addrs, err := lookup(ctx, "ip", host)
+	if err != nil {
 		return nil
 	}
 	var out []string
-	for _, a := range addrs {
-		if ip4 := a.To4(); ip4 != nil && !ip4.IsLoopback() {
-			out = append(out, ip4.String())
+	for _, ip := range addrs {
+		if usableGateway(ip) {
+			ip = ip.Unmap()
+			out = append(out, netip.PrefixFrom(ip, ip.BitLen()).String())
 		}
 	}
 	out = uniqueSortedStrings(out)
 	if len(out) > 0 {
-		gatewayIPCache.Store(host, out)
+		gatewayIPCache.Store(host, gatewayEntry{out, now.Add(5 * time.Minute)})
+	}
+	return out
+}
+
+// Keep the resolver order advertised by the adapter. Sorting IP strings
+// silently promotes a secondary resolver to primary.
+func orderedServers(values []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v != "" && !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
 	}
 	return out
 }

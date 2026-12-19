@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useI18n, type MessageKey } from './i18n';
+import { localizeError, useI18n, type MessageKey } from './i18n';
 import { api } from './api/client';
 import { APP_VERSION, applyBrandToDocument } from './brand/brandConfig';
 import { BrandSidebarLogo } from './brand/BrandVisuals';
@@ -53,6 +53,7 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [notice, setNotice] = useState('');
+  const [dismissedRecovery, setDismissedRecovery] = useState<string>();
   const [resetOpen, setResetOpen] = useState(false);
   const [debugBundle, setDebugBundle] = useState<string | null>(null);
 
@@ -71,16 +72,26 @@ export const App: React.FC = () => {
     setTab('rules');
   };
 
-  const refreshAll = useCallback(async () => {
-    const [st, profData, cfg] = await Promise.all([
-      api.getStatus(),
-      api.getProfiles(),
-      api.getSettings(),
-    ]);
-    setStatus(st);
-    setProfiles(profData.profiles || []);
-    setSettings(cfg);
+  // A delayed poll must not revert the status returned after a disconnect or restart.
+  const requests = useRef({ sent: 0, status: 0, settings: 0 });
+  const refreshStatus = useCallback(async () => {
+    const id = ++requests.current.sent;
+    const next = await api.getStatus();
+    if (id > requests.current.status) {
+      requests.current.status = id;
+      setStatus(next);
+    }
   }, []);
+
+  const refreshAll = useCallback(async () => {
+    const id = ++requests.current.sent;
+    const [profData, cfg] = await Promise.all([api.getProfiles(), api.getSettings(), refreshStatus()]);
+    if (id > requests.current.settings) {
+      requests.current.settings = id;
+      setProfiles(profData.profiles || []);
+      setSettings(cfg);
+    }
+  }, [refreshStatus]);
 
   const settingsLoadedRef = useRef(false);
   settingsLoadedRef.current = settings !== null;
@@ -92,10 +103,10 @@ export const App: React.FC = () => {
         refreshAll().catch(() => {});
         return;
       }
-      api.getStatus().then(setStatus).catch(() => {});
+      refreshStatus().catch(() => {});
     }, 1200);
     return () => clearInterval(id);
-  }, [refreshAll]);
+  }, [refreshAll, refreshStatus]);
 
   const showDiagnostics = async () => {
     try {
@@ -110,7 +121,7 @@ export const App: React.FC = () => {
     try {
       const rep = await api.healNetwork(false);
       await refreshAll();
-      notify(t('Сброс сети выполнен') + ': ' + rep.actions.join(' · '));
+      notify([t('Сброс сети выполнен'), ...(rep.actions || []).map(localizeError)].join(' · '));
     } catch (e: any) {
       notify(t('Ошибка сброса') + ': ' + e.message);
     }
@@ -121,8 +132,11 @@ export const App: React.FC = () => {
   }
 
   const isConnected = status.state === 'connected';
+  const warning = Boolean(status.core_warning || status.proxy_warning);
   const dotClass =
-    status.state === 'connected'
+    warning
+      ? 'status-dot pending'
+      : status.state === 'connected'
       ? 'status-dot online'
       : status.state === 'connecting' || status.state === 'stopping'
       ? 'status-dot pending'
@@ -273,10 +287,22 @@ export const App: React.FC = () => {
           </div>
         </header>
 
+        {(warning || settings.mode === 'system_proxy') && (
+          <div className="network-warnings">
+            {status.core_warning && <div role="alert">{localizeError(status.core_warning)}</div>}
+            {status.proxy_warning && <div role="alert">{localizeError(status.proxy_warning)}</div>}
+            {settings.mode === 'system_proxy' && (
+              <div>{t('Правила действуют только для трафика, который приложения отправляют через системный прокси. Остальные соединения могут идти напрямую.')}</div>
+            )}
+          </div>
+        )}
         <main className="content-scroll">
-          {status.self_heal_triggered && (
+          {status.self_heal_triggered && status.self_heal_triggered !== dismissedRecovery && (
             <div className="notice-bar">
-              <span>{t('Восстановление после сбоя')}: {status.self_heal_triggered}</span>
+              <span>{t('Восстановление после сбоя')}: {status.self_heal_triggered.split('; ').map(localizeError).join(' · ')}</span>
+              <button className="btn btn-sm" onClick={() => setDismissedRecovery(status.self_heal_triggered)}>
+                {t('Закрыть')}
+              </button>
             </div>
           )}
           {notice && (
@@ -300,6 +326,7 @@ export const App: React.FC = () => {
           )}
           {tab === 'dpi' && (
             <DPITab
+              onGoApps={() => setTab('apps')}
               status={status}
               settings={settings}
               onRefreshAll={refreshAll}
@@ -334,6 +361,7 @@ export const App: React.FC = () => {
           )}
           {tab === 'connections' && (
             <ConnectionsTab
+              onGoApps={() => setTab('apps')}
               settings={settings}
               onRefreshAll={refreshAll}
               onNotify={notify}
@@ -355,7 +383,9 @@ export const App: React.FC = () => {
         <div className="row" style={{ gap: 14 }}>
           <span className="row" style={{ gap: 6 }}>
             <span className={dotClass} />
-            <span>{isConnected ? t('Туннель активен') : t('VPN откл.')}</span>
+            <span>{status.core_warning ? t('Состояние VPN неизвестно')
+              : isConnected && settings.mode === 'system_proxy' ? t('Системный прокси включён')
+              : isConnected ? t('Туннель активен') : t('VPN откл.')}</span>
           </span>
           <span className="row" style={{ gap: 6 }}>
             <span className={status.dpi?.running ? 'status-dot online' : 'status-dot'} />

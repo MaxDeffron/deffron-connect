@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/options"
@@ -61,9 +62,9 @@ func main() {
 	var wailsCtx context.Context
 	var ctrl *app.Controller
 	ready := make(chan struct{})
-	shutdown := sync.OnceFunc(func() {
+	shutdown := desktop.BoundedShutdown(3*time.Second, func(ctx context.Context) {
 		window.Stop()
-		ctrl.ShutdownApp(context.Background())
+		ctrl.ShutdownApp(ctx)
 	})
 	copyClipboard := func(text string) error {
 		if wailsCtx == nil {
@@ -117,7 +118,7 @@ func main() {
 		MinHeight:        600,
 		BackgroundColour: winBG,
 		SingleInstanceLock: &options.SingleInstanceLock{
-			UniqueId: "myvpn-windows-client-single-instance-v1",
+			UniqueId: "deffron-connect-windows-single-instance-v2",
 			OnSecondInstanceLaunch: func(_ options.SecondInstanceData) {
 				select {
 				case <-ready:

@@ -18,6 +18,10 @@ func TestDebugBundleReportsMissingProfileWithoutChangingState(t *testing.T) {
 	}
 	c.lastError = "dial tcp private-gateway.example:443: i/o timeout"
 	c.localRunner.AppendLog("warn", "client", "GET https://private-gateway.example/private-token")
+	en := c.buildDebugBundle(t.Context(), true)
+	if !strings.Contains(en, "# Deffron Connect Safe Debug Bundle") || !strings.Contains(en, "no servers") || !strings.Contains(en, "Client settings") || strings.Contains(en, "private-") {
+		t.Fatal("English report missing localized, redacted diagnostics")
+	}
 	bundle := c.BuildDebugBundle(t.Context())
 	if strings.Contains(bundle, "private-") || strings.Contains(bundle, settings.ClashAPISecret) {
 		t.Fatal("bundle contains sensitive context")

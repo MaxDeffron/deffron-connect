@@ -38,6 +38,12 @@ try {
         if (Test-Path -LiteralPath $resource) { Remove-Item -LiteralPath $resource }
     }
 
+    $version = (Get-Content -Raw -LiteralPath 'frontend/package.json' | ConvertFrom-Json).version
+    $info = (Get-Item -LiteralPath "$output\DeffronConnect.exe").VersionInfo
+    if ($info.ProductName -ne 'Deffron Connect' -or $info.ProductVersion -ne $version -or $info.FileVersion -ne "$version.0") {
+        throw "Windows version information does not match the frontend release $version."
+    }
+
     foreach ($name in 'sing-box.exe', 'sing-box-LICENSE.txt', 'wintun.dll') {
         if (Test-Path -LiteralPath "bin\$name" -PathType Leaf) {
             Copy-Item -LiteralPath "bin\$name" -Destination $bin

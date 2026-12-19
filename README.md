@@ -1,6 +1,6 @@
 # Deffron Connect
 
-**Desktop VPN client for Windows and macOS** · v1.2.0 · [MaxDeffron](https://github.com/MaxDeffron)
+**Desktop VPN client for Windows and macOS** · v1.2.1 · [MaxDeffron](https://github.com/MaxDeffron)
 
 Import a subscription or server link, choose a server, and decide which applications and destinations use the tunnel. Deffron Connect generates the routing configuration locally and runs it with [sing-box](https://github.com/SagerNet/sing-box). Bring your own servers or subscription.
 
@@ -25,6 +25,22 @@ Both previews use synthetic profiles. View the [Windows](windows/docs/) and [mac
 - **Routing** — Go translates app selections, domain rules and network prefixes into sing-box configuration. The client supports TUN and local proxy modes. A direct rule sends matching traffic outside the VPN.
 - **Platform integration** — The [Windows client](windows/) includes a background service, tray controls and optional DPI rules. The [macOS client](macos/) uses a launch daemon.
 - **Offline testing** — The [emulator](emulator/) checks routing decisions against synthetic traffic. Playwright tests both frontends with mocked backend responses.
+
+## What changed in 1.2.1
+
+- **Connection status** — A confirmed service or helper crash clears the connected state and the cached exit IP. If the helper cannot be reached, the client shows an unknown state. A system proxy setup failure stops a proxy-only session. Combined mode keeps the tunnel and shows a warning.
+- **IP checks and split routing** — The dashboard checks the VPN exit while connected. Other apps using the same local proxy keep their own routes when they visit the same IP check sites. After system and corporate exceptions, explicit destination blocks take priority over other custom rules. Custom rules precede app selections. App selections precede automatic DPI routes. The optional direct regional exception still applies to apps selected for the VPN.
+- **DNS** — Default direct and tunnel resolvers use HTTPS. The direct resolver accepts an IP address, a URL with an IP address, or `local` for the OS resolver. Explicit UDP remains available. Windows DPI uses this setting for server exclusions and accepts IPv6. If you use HTTP/3 or QUIC for direct DNS, choose a supported transport such as HTTPS before enabling hostname exclusions. Corporate DNS uses ordered resolvers and keeps negative answers within the corporate zone.
+- **Preferences** — App lists stay synchronized with saved presets. Startup switches no longer save unfinished settings. A double-click selects and connects once. Both interfaces flag proxy-only coverage and report when a session cannot be verified.
+
+**Connection limits** — A system proxy covers only apps and protocols that honor it. OS DNS, UDP and WebRTC can take other routes. A direct route exposes the network's IP to its destination. The dashboard cannot verify every app's route. There is no kill switch, so traffic may leave through the regular network if a tunnel stops.
+
+## Upgrading on Windows
+
+1. Keep a private backup of `data/`. Fully quit the previous client, including the tray. If you use the legacy `MyVPNService` or its startup entry, manage them through the original installation before upgrading. This version leaves legacy registrations alone. Avoid running two clients on the same local ports.
+2. Keep `DeffronConnect.exe` and its matching `bin/` together in a folder only you can modify. Run the desktop client normally. Confirm UAC only for a trusted build. The service installer copies the helper, core and optional DPI kit into a protected directory under Program Files. It does not verify vendor signatures.
+3. Use **Settings → Install service** for TUN or DPI, or approve the prompt on first use. `DeffronConnectService` uses an owner-restricted local named pipe and builds its own configuration. It uses `deffron-tun` and refuses external node plugins.
+4. The service is tied to one Windows account and installation path. Disconnect and use **Reinstall** after updating the helper, core or DPI kit in place. To move the portable app, uninstall its service from the original location first.
 
 ## Try the UI without a VPN
 
@@ -78,7 +94,7 @@ cd ..\emulator
 go run . --myvpn ..\windows --matrix ..\windows\dist\matrix --strict --json
 ```
 
-The exporter generates four synthetic configurations. The emulator validates them with the local core and checks 57 routing expectations without opening a tunnel. These checks cover configuration behavior. Live connectivity, DNS behavior and egress IP still depend on the host network and the selected server.
+The exporter generates seven synthetic configurations. The emulator validates them with the local core and checks 125 routing expectations without opening a tunnel. The matrix includes app inclusion and exclusion, conflicting destination rules, OpenVPN split DNS and the difference between a dashboard probe and a browser request. The Windows Go suite also exercises the real core with loopback-only proxy and DNS servers when the executable is available. Live connectivity, DNS behavior and egress IP still depend on the host network and the selected server.
 
 ## Keep profiles private
 

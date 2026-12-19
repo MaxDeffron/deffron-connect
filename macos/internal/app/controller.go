@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -29,10 +30,22 @@ type Controller struct {
 	daemonBin   string
 	store       *Store
 	journal     *netguard.JournalStore
-	localRunner *engine.Runner
+	localRunner coreRunner
 	svcClient   *service.Client
 	ovpnWatcher *openvpn.Watcher
 
+	// The operation lock protects process and proxy ownership across I/O.
+	usedService bool // retained after disconnect so a manual helper can exit with the UI
+	corePID     int
+	proxyPort   uint16
+	setProxy    func(context.Context, uint16, []string, bool) error
+
+	// mu protects the status snapshot, including late replies from the daemon.
+	sessionID        uint64
+	lastServiceCheck time.Time
+	shutdownDone     chan struct{}
+	coreWarning      string
+	proxyWarning     string
 	state            model.ConnectionState
 	shuttingDown     bool
 	usingServiceCore bool
@@ -63,18 +76,11 @@ func NewControllerWithPaths(binDir, dataDir string) (*Controller, error) {
 		return c, nil
 	}
 	_, _ = service.EnsureIPCToken(dataDir)
-	// Если демон уже запущен и держит активный TUN (например UI перезапустили), подхватываем статус без сброса сети!
-	if ds, err := c.svcClient.Status(context.Background()); err == nil && ds.Running {
-		c.state = model.StateConnected
-		c.usingServiceCore = true
-		if ds.StartedAtUnix > 0 {
-			t := time.Unix(ds.StartedAtUnix, 0)
-			c.startedAt = &t
+	if !c.resumeService(settings) {
+		if rep := netguard.StartupSelfHeal(c.journal, c.singBoxBin); rep.Triggered {
+			c.healNotice = strings.Join(rep.Actions, "; ")
+			c.localRunner.AppendLog("warn", "client", "Self-Heal при старте: "+c.healNotice)
 		}
-		c.startStreamsLocked()
-	} else if rep := netguard.StartupSelfHeal(c.journal, c.singBoxBin); rep.Triggered {
-		c.healNotice = strings.Join(rep.Actions, "; ")
-		c.localRunner.AppendLog("warn", "client", "Self-Heal при старте: "+c.healNotice)
 	}
 
 	_ = service.SyncMacLaunchAgent(settings.LaunchOnStartup)
@@ -114,6 +120,7 @@ func newController(binDir, dataDir string, store *Store) *Controller {
 		state:       model.StateDisconnected,
 		probeExitIP: probeExitIP,
 	}
+	c.setProxy = c.setSystemProxy
 	c.localRunner = engine.NewRunner(singBoxBin, runtimeDir, c.onLocalCoreExited)
 	return c
 }
@@ -130,6 +137,7 @@ func (c *Controller) SyncOpenVPNWatcher() *configgen.OpenVPNRuntimeState {
 	return c.ovpnWatcher.SyncState(c.store.GetSettings, func(st *configgen.OpenVPNRuntimeState) {
 		c.mu.Lock()
 		isConnected := c.state == model.StateConnected && !c.shuttingDown
+		sessionID := c.sessionID
 		c.mu.Unlock()
 
 		if st.AdapterUp {
@@ -138,28 +146,39 @@ func (c *Controller) SyncOpenVPNWatcher() *configgen.OpenVPNRuntimeState {
 			c.localRunner.AppendLog("info", "client", "Туннель OpenVPN отключился, возврат к стандартным маршрутам")
 		}
 		if isConnected {
-			go c.reconnectIfConnected(context.Background())
+			go c.reconnectIfConnected(context.Background(), sessionID)
 		}
 	})
 }
 
 func (c *Controller) buildConfigBytesFromState(settings model.AppSettings, ovpnState *configgen.OpenVPNRuntimeState) ([]byte, error) {
+	input, err := c.configInput(settings, ovpnState)
+	if err != nil {
+		return nil, err
+	}
+	return configgen.BuildJSON(input)
+}
+
+func (c *Controller) configInput(settings model.AppSettings, ovpnState *configgen.OpenVPNRuntimeState) (configgen.BuildInput, error) {
 	prof, selectedTag := c.store.ActiveProfile()
 	if prof == nil || len(prof.Nodes) == 0 {
-		return nil, fmt.Errorf("сначала добавьте подписку или хотя бы один сервер")
+		return configgen.BuildInput{}, fmt.Errorf("сначала добавьте подписку или хотя бы один сервер")
+	}
+	if !validPorts(settings) {
+		return configgen.BuildInput{}, configgen.ErrPortConflict
 	}
 	needsTUN := settings.Mode == model.ModeTUN || settings.Mode == model.ModeTUNAndProxy
 	cacheDir := c.runtimeDir
 	if needsTUN && !settings.DryRunMode && !service.IsCurrentProcessAdmin() {
 		cacheDir = filepath.Join(c.dataDir, "runtime-daemon")
 	}
-	return configgen.BuildJSON(configgen.BuildInput{
+	return configgen.BuildInput{
 		Settings:        settings,
 		Nodes:           prof.Nodes,
 		SelectedNodeTag: selectedTag,
 		CacheFilePath:   filepath.Join(cacheDir, "cache.db"),
 		OpenVPNState:    ovpnState,
-	})
+	}, nil
 }
 
 // Connect запускает (или бесшовно перезапускает) VPN на macOS.
@@ -170,10 +189,13 @@ func (c *Controller) Connect(ctx context.Context) error {
 }
 
 // Отложенная смена настроек или адаптера не должна отменять ручное отключение.
-func (c *Controller) reconnectIfConnected(ctx context.Context) error {
+func (c *Controller) reconnectIfConnected(ctx context.Context, expectedSession ...uint64) error {
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
-	if !c.isConnected() {
+	c.mu.Lock()
+	stale := len(expectedSession) > 0 && expectedSession[0] != c.sessionID
+	c.mu.Unlock()
+	if stale || !c.isConnected() {
 		return nil
 	}
 	return c.connectLocked(ctx)
@@ -205,9 +227,23 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 	if settings.OpenVPN.Enabled && !settings.DryRunMode {
 		ovpnState = c.SyncOpenVPNWatcher()
 	}
-	cfgBytes, err := c.buildConfigBytesFromState(settings, ovpnState)
+	input, err := c.configInput(settings, ovpnState)
+	var cfgBytes []byte
+	if err == nil {
+		cfgBytes, err = configgen.BuildJSON(input)
+	}
 	if err == nil {
 		err = c.localRunner.ValidateConfig(cfgBytes)
+	}
+	needsTUN := settings.Mode == model.ModeTUN || settings.Mode == model.ModeTUNAndProxy
+	useService := needsTUN && !settings.DryRunMode && !service.IsCurrentProcessAdmin()
+	if err == nil && useService {
+		if err = c.svcClient.EnsureReady(ctx, c.daemonBin, c.binDir, c.dataDir, settings.ServiceAutostart); err != nil {
+			err = fmt.Errorf("для создания интерфейса utun на macOS нужен LaunchDaemon: %w", err)
+		}
+	}
+	if err == nil {
+		err = ctx.Err()
 	}
 	if err != nil {
 		// Действующий сеанс ещё не трогали. Оставляем доступной кнопку отключения.
@@ -233,79 +269,82 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 	}
 
 	c.mu.Lock()
-	if wasConnected {
-		c.resetExitIPLocked()
+	if c.shuttingDown {
+		c.mu.Unlock()
+		return context.Canceled
 	}
+	c.sessionID++
+	c.resetExitIPLocked()
 	c.state = model.StateConnecting
 	c.mu.Unlock()
 
-	needsTUN := settings.Mode == model.ModeTUN || settings.Mode == model.ModeTUNAndProxy
-	needsSysProxy := settings.Mode == model.ModeSystemProxy || settings.Mode == model.ModeTUNAndProxy
+	if wasSvc && !useService {
+		if err := c.svcClient.StopCore(ctx); err != nil {
+			return c.serviceStopFailed(err)
+		}
+	} else if !wasSvc && useService {
+		if err := c.localRunner.Stop(); err != nil {
+			c.failState(err)
+			return err
+		}
+		if err := c.clearCoreJournalLocked(); err != nil {
+			return c.endSessionLocked(ctx, err)
+		}
+	}
 
-	var usedService bool
-	if needsTUN && !service.IsCurrentProcessAdmin() {
-		// При переходе из System Proxy в TUN сначала освобождаем порты 20808/29090 у локального раннера
-		_ = c.localRunner.Stop()
-		if err := c.svcClient.EnsureReady(ctx, c.daemonBin, c.binDir, c.dataDir, settings.ServiceAutostart); err != nil {
-			c.failState(fmt.Errorf("для создания интерфейса utun на macOS нужен LaunchDaemon: %w", err))
-			return err
-		}
-		if _, err := c.svcClient.StartCore(ctx, cfgBytes, settings.ClashAPIPort, settings.ClashAPISecret); err != nil {
-			c.failState(err)
-			return err
-		}
-		usedService = true
+	var pid int
+	if useService {
+		c.usedService = true
+		pid, err = c.svcClient.StartCore(ctx, cfgBytes, settings.ClashAPIPort, settings.ClashAPISecret)
 	} else {
-		// При переходе из TUN (LaunchDaemon) в System Proxy сначала гасим sing-box в демоне, исключая bind: address already in use
-		if wasSvc || service.QueryOSServiceStatus().Running {
-			_ = c.svcClient.StopCore(ctx)
+		pid, err = c.localRunner.Start(cfgBytes)
+	}
+	if err != nil {
+		// Start performs one last validation before replacing a local core.
+		if wasConnected && !wasSvc && !useService {
+			if running, _ := c.localRunner.IsRunning(); running {
+				c.mu.Lock()
+				c.state = model.StateConnected
+				c.lastError = err.Error()
+				c.mu.Unlock()
+				return err
+			}
 		}
-		pid, err := c.localRunner.Start(cfgBytes)
-		if err != nil {
-			c.failState(err)
-			return err
+		if wasSvc && useService {
+			// An IPC error cannot confirm that the previous core stopped.
+			return c.serviceStopFailed(err)
 		}
-		j, _ := c.journal.Load()
+		return c.endSessionLocked(ctx, err)
+	}
+
+	if !useService {
+		c.corePID = pid
+		j, loadErr := c.journal.Load()
+		if loadErr != nil && !errors.Is(loadErr, os.ErrNotExist) {
+			return c.endSessionLocked(ctx, errors.Join(loadErr, c.localRunner.Stop()))
+		}
 		if j == nil {
 			j = &netguard.GuardJournal{}
 		}
 		j.TunActive = needsTUN
 		j.SingBoxExePath = c.singBoxBin
 		j.SingBoxPID = pid
-		_ = c.journal.Save(j)
-	}
-
-	if needsSysProxy {
-		var bypassExtra []string
-		if settings.OpenVPN.Enabled && ovpnState != nil {
-			for _, s := range append(ovpnState.DNSSuffixes, settings.OpenVPN.CustomDomains...) {
-				s = strings.TrimPrefix(strings.TrimSpace(s), ".")
-				if s != "" {
-					bypassExtra = append(bypassExtra, "*."+s, s)
-				}
-			}
-		}
-		var proxyErr error
-		if usedService || service.QueryOSServiceStatus().Running {
-			proxyErr = c.svcClient.SetSystemProxy(ctx, true, settings.MixedPort, bypassExtra, false)
-		} else {
-			proxyErr = netguard.EnableSystemProxy(c.journal, settings.MixedPort, bypassExtra)
-		}
-		if proxyErr != nil {
-			c.localRunner.AppendLog("warn", "client", "Не удалось включить системный прокси macOS: "+proxyErr.Error())
+		if err := c.journal.Save(j); err != nil {
+			return c.endSessionLocked(ctx, errors.Join(err, c.localRunner.Stop()))
 		}
 	} else {
-		if usedService || service.QueryOSServiceStatus().Running {
-			_ = c.svcClient.SetSystemProxy(ctx, false, 0, nil, false)
-		} else {
-			_, _ = netguard.DisableSystemProxy(c.journal, false)
-		}
+		c.corePID = pid
 	}
 
+	if err := c.configureProxyLocked(ctx, settings, ovpnState, useService); err != nil {
+		// Proxy-only mode always uses our local runner.
+		return c.endSessionLocked(ctx, errors.Join(err, c.localRunner.Stop()))
+	}
 	now := time.Now()
 	c.mu.Lock()
 	c.state = model.StateConnected
-	c.usingServiceCore = usedService
+	c.usingServiceCore = useService
+	c.coreWarning = ""
 	if c.startedAt == nil {
 		c.startedAt = &now
 	}
@@ -322,60 +361,32 @@ func (c *Controller) Disconnect(ctx context.Context) error {
 }
 
 func (c *Controller) disconnectLocked(ctx context.Context) error {
-	dryRun := c.store.GetSettings().DryRunMode
 	c.mu.Lock()
+	c.sessionID++
 	c.resetExitIPLocked()
-	if dryRun && !c.usingServiceCore && c.startedAt == nil {
-		c.state = model.StateDisconnected
-		c.lastError = ""
-		c.mu.Unlock()
-		return nil
-	}
 	c.state = model.StateStopping
-	if c.streamCancel != nil {
-		c.streamCancel()
-		c.streamCancel = nil
-	}
 	wasSvc := c.usingServiceCore
 	c.mu.Unlock()
 
-	svcRunning := service.QueryOSServiceStatus().Running
-	if wasSvc || svcRunning {
-		_ = c.svcClient.StopCore(ctx)
-	}
-	_ = c.localRunner.Stop()
-	if svcRunning {
-		if err := c.svcClient.SetSystemProxy(ctx, false, 0, nil, false); err != nil {
-			_, _ = netguard.DisableSystemProxy(c.journal, false)
+	if wasSvc {
+		if err := c.svcClient.StopCore(ctx); err != nil {
+			return c.serviceStopFailed(err)
 		}
-	} else {
-		_, _ = netguard.DisableSystemProxy(c.journal, false)
+	} else if err := c.localRunner.Stop(); err != nil {
+		c.failState(err)
+		return err
 	}
-	if j, jErr := c.journal.Load(); jErr == nil && j != nil {
-		j.TunActive = false
-		if !j.ProxyActive {
-			_ = c.journal.Clear()
-		} else {
-			_ = c.journal.Save(j)
-		}
-	}
-
-	c.mu.Lock()
-	c.state = model.StateDisconnected
-	c.lastError = ""
-	c.usingServiceCore = false
-	c.startedAt = nil
-	c.traffic = model.TrafficSample{}
-	c.mu.Unlock()
-	return nil
+	return c.endSessionLocked(ctx, nil)
 }
 
 func (c *Controller) EmergencyReset(ctx context.Context, dryRun bool) netguard.HealReport {
 	if dryRun {
 		return netguard.EmergencyReset(c.journal, c.singBoxBin, true)
 	}
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	c.ovpnWatcher.Stop()
-	_ = c.Disconnect(ctx)
+	_ = c.disconnectLocked(ctx)
 	if svcSt := service.QueryOSServiceStatus(); svcSt.Running {
 		if rep, err := c.svcClient.Heal(ctx, false); err == nil && rep != nil {
 			_, _ = netguard.DisableSystemProxy(c.journal, true)
@@ -386,23 +397,50 @@ func (c *Controller) EmergencyReset(ctx context.Context, dryRun bool) netguard.H
 }
 
 func (c *Controller) Status(ctx context.Context) model.RuntimeStatus {
+	var svcSt model.ServiceStatus
+	if !c.store.GetSettings().DryRunMode {
+		svcSt = service.QueryOSServiceStatus()
+		c.pollService(ctx, c.svcClient.Status)
+	}
+	c.mu.Lock()
+	connected := c.state == model.StateConnected && c.coreWarning == "" && !c.shuttingDown
+	ipGeneration := c.exitIPGeneration
+	c.mu.Unlock()
+
+	var resolved string
+	if connected {
+		if now, err := c.clash().GetNowNode(ctx, configgen.TagProxySelect); err == nil {
+			if now == configgen.TagAutoBest {
+				if autoNow, err2 := c.clash().GetNowNode(ctx, configgen.TagAutoBest); err2 == nil && autoNow != "" {
+					now = "auto (" + autoNow + ")"
+				}
+			}
+			c.observeExitNode(ipGeneration, now)
+			resolved = now
+		}
+	}
 	activeID, selectedTag := c.store.Selection()
 	settings := c.store.GetSettings()
-	var svcSt model.ServiceStatus
-	if !settings.DryRunMode {
-		svcSt = service.QueryOSServiceStatus()
-	}
 	ovpnCur := c.ovpnWatcher.CurrentState()
 	version := c.localRunner.SingBoxVersion()
 
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	// Node selection or a confirmed core exit may have completed during
+	// the Clash request. Always return a fresh snapshot.
+	if c.state != model.StateConnected || c.coreWarning != "" || c.exitIPNode != resolved {
+		resolved = ""
+	}
 	st := model.RuntimeStatus{
+		CurrentResolved: resolved,
 		State:           c.state,
 		ActiveProfileID: activeID,
 		SelectedNodeTag: selectedTag,
 		Mode:            settings.Mode,
 		StartedAt:       c.startedAt,
 		LastError:       c.lastError,
+		CoreWarning:     c.coreWarning,
+		ProxyWarning:    c.proxyWarning,
 		Traffic:         c.traffic,
 		Service:         svcSt,
 		OpenVPN: model.OpenVPNLiveInfo{
@@ -415,21 +453,6 @@ func (c *Controller) Status(ctx context.Context) model.RuntimeStatus {
 		},
 		SingBoxVersion:    version,
 		SelfHealTriggered: c.healNotice,
-	}
-	connected := c.state == model.StateConnected
-	ipGeneration := c.exitIPGeneration
-	c.mu.Unlock()
-
-	if connected {
-		if now, err := c.clash().GetNowNode(ctx, configgen.TagProxySelect); err == nil {
-			if now == configgen.TagAutoBest {
-				if autoNow, err2 := c.clash().GetNowNode(ctx, configgen.TagAutoBest); err2 == nil && autoNow != "" {
-					now = "auto (" + autoNow + ")"
-				}
-			}
-			c.observeExitNode(ipGeneration, now)
-			st.CurrentResolved = now
-		}
 	}
 	return st
 }
@@ -447,16 +470,45 @@ func (c *Controller) RecentLogs(ctx context.Context) []model.LogEntry {
 }
 
 func (c *Controller) InstallService() error {
-	instCmd := "install"
-	if c.store.GetSettings().ServiceAutostart {
-		instCmd = "install-auto"
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	return c.installServiceLocked(c.store.GetSettings().ServiceAutostart)
+}
+
+func (c *Controller) installServiceLocked(auto bool) error {
+	// An upgrade stops the previous helper. Never interrupt an active
+	// tunnel or filter before the user has had a chance to disconnect.
+	c.mu.Lock()
+	busy, stopping := c.usingServiceCore || c.state == model.StateConnected, c.shuttingDown
+	c.mu.Unlock()
+	if stopping {
+		return errors.New("приложение завершает работу")
 	}
-	return service.RunElevatedServiceCommand(c.daemonBin, c.binDir, c.dataDir, instCmd)
+	if busy {
+		return errors.New("Перед обновлением службы отключите VPN")
+	}
+	cmd := "install"
+	if auto {
+		cmd = "install-auto"
+	}
+	if err := service.RunElevatedServiceCommand(c.daemonBin, c.binDir, c.dataDir, cmd); err != nil {
+		return err
+	}
+	c.usedService = true
+	return nil
 }
 
 func (c *Controller) UninstallService(ctx context.Context) error {
-	_ = c.Disconnect(ctx)
-	return service.RunElevatedServiceCommand(c.daemonBin, c.binDir, c.dataDir, "uninstall")
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if err := c.disconnectLocked(ctx); err != nil {
+		return err
+	}
+	if err := service.RunElevatedServiceCommand(c.daemonBin, c.binDir, c.dataDir, "uninstall"); err != nil {
+		return err
+	}
+	c.usedService = false
+	return nil
 }
 
 func (c *Controller) ApplyStartupPreferences(prev, next model.AppSettings) error {
@@ -468,37 +520,52 @@ func (c *Controller) ApplyStartupPreferences(prev, next model.AppSettings) error
 			return err
 		}
 	}
-	if prev.ServiceAutostart != next.ServiceAutostart && service.QueryOSServiceStatus().Installed {
-		instCmd := "install"
-		if next.ServiceAutostart {
-			instCmd = "install-auto"
-		}
-		if err := service.RunElevatedServiceCommand(c.daemonBin, c.binDir, c.dataDir, instCmd); err != nil {
-			return err
-		}
+	if (prev.ServiceAutostart != next.ServiceAutostart || prev.DryRunMode) && service.QueryOSServiceStatus().Installed {
+		return c.installServiceLocked(next.ServiceAutostart)
 	}
 	return nil
 }
 
 func (c *Controller) ShutdownApp(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
 	c.mu.Lock()
-	c.shuttingDown = true
-	c.resetExitIPLocked()
+	if c.shutdownDone == nil {
+		c.shuttingDown = true
+		c.resetExitIPLocked()
+		c.shutdownDone = make(chan struct{})
+		go c.shutdown(ctx, c.shutdownDone)
+	}
+	done := c.shutdownDone
 	c.mu.Unlock()
-	c.ovpnWatcher.Stop()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		// The recovery journal stays intact until cleanup actually succeeds.
+	}
+}
 
+func (c *Controller) shutdown(ctx context.Context, done chan struct{}) {
+	defer close(done)
 	c.opMu.Lock()
-	if c.store.GetSettings().DryRunMode {
-		c.opMu.Unlock()
+	defer c.opMu.Unlock()
+	c.ovpnWatcher.Stop()
+	settings := c.store.GetSettings()
+	if settings.DryRunMode {
 		return
 	}
-	_ = c.disconnectLocked(ctx)
-	c.opMu.Unlock()
-
-	if !c.store.GetSettings().ServiceAutostart {
+	if err := c.disconnectLocked(ctx); err != nil {
+		c.localRunner.AppendLog("warn", "client", err.Error())
+	}
+	if c.usedService && !settings.ServiceAutostart && ctx.Err() == nil {
+		// A failed stop or a new session means the helper is still needed.
+		ds, err := c.svcClient.Status(ctx)
+		if err != nil || ds.Running {
+			return
+		}
 		service.DisarmDaemonWakeFile(c.dataDir)
-		if service.QueryOSServiceStatus().Running {
-			_ = c.svcClient.QuitService(ctx)
+		if err := c.svcClient.QuitService(ctx); err != nil {
+			c.localRunner.AppendLog("warn", "client", err.Error())
 		}
 	}
 }
@@ -524,26 +591,6 @@ func (c *Controller) onLocalCoreExited(err error) {
 		c.mu.Unlock()
 		return
 	}
-	if c.streamCancel != nil {
-		c.streamCancel()
-		c.streamCancel = nil
-	}
-	c.state = model.StateDisconnected
-	c.startedAt = nil
-	c.resetExitIPLocked()
-	c.traffic = model.TrafficSample{}
-	if err != nil {
-		c.state = model.StateError
-		c.lastError = err.Error()
-	}
 	c.mu.Unlock()
-	_, _ = netguard.DisableSystemProxy(c.journal, false)
-	if j, jErr := c.journal.Load(); jErr == nil && j != nil {
-		j.TunActive = false
-		if !j.ProxyActive {
-			_ = c.journal.Clear()
-		} else {
-			_ = c.journal.Save(j)
-		}
-	}
+	_ = c.endSessionLocked(context.Background(), err)
 }

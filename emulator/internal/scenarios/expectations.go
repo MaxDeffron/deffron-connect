@@ -117,37 +117,43 @@ func (o SuiteOptions) category(f sim.FlowRequest) (active, autoDirect, forceVPN 
 // Пользовательское правило по IP не меняет выбор DNS. Правила доменов
 // задают оба решения, и в каждом списке побеждает первое совпадение.
 func (o SuiteOptions) customTargets(f sim.FlowRequest) (route, dns string) {
-	for _, r := range o.state.Settings.CustomRules {
-		v := strings.TrimSpace(r.Value)
-		if !r.Enabled || v == "" {
-			continue
-		}
-		match := false
-		switch r.Match {
-		case "domain":
-			match = strings.EqualFold(f.Domain, v)
-		case "domain_suffix":
-			match = suffixMatch(f.Domain, v)
-		case "ip_cidr":
-			ip, _ := netip.ParseAddr(f.DestIPv4)
-			prefix, err := netip.ParsePrefix(v)
-			match = v == f.DestIPv4 || (err == nil && prefix.Contains(ip))
-		}
-		if !match {
-			continue
-		}
-		outbound, server := "vpn", "dns-remote"
-		switch r.Outbound {
-		case "block":
-			outbound, server = "reject", "reject"
-		case "direct":
-			outbound, server = "direct", "dns-direct"
-		}
-		if route == "" {
-			route = outbound
-		}
-		if r.Match != "ip_cidr" {
-			return route, server
+	for _, block := range []bool{true, false} {
+		for _, r := range o.state.Settings.CustomRules {
+			v := strings.TrimSpace(r.Value)
+			if !r.Enabled || v == "" || (r.Outbound == "block") != block {
+				continue
+			}
+			match := false
+			switch r.Match {
+			case "domain":
+				match = strings.EqualFold(f.Domain, v)
+			case "domain_suffix":
+				match = suffixMatch(f.Domain, v)
+			case "ip_cidr":
+				// HTTP CONNECT supplies the host name before the peer IP is known.
+				if f.MixedInbound != "" && f.Domain != "" {
+					continue
+				}
+				ip, _ := netip.ParseAddr(f.DestIPv4)
+				prefix, err := netip.ParsePrefix(v)
+				match = v == f.DestIPv4 || (err == nil && prefix.Contains(ip))
+			}
+			if !match {
+				continue
+			}
+			outbound, server := "vpn", "dns-remote"
+			switch r.Outbound {
+			case "block":
+				outbound, server = "reject", "reject"
+			case "direct":
+				outbound, server = "direct", "dns-direct"
+			}
+			if route == "" {
+				route = outbound
+			}
+			if r.Match != "ip_cidr" {
+				return route, server
+			}
 		}
 	}
 	return route, ""
@@ -162,12 +168,18 @@ func (o SuiteOptions) applyExpectations(f *sim.FlowRequest) {
 	ruDomain := strings.HasSuffix(f.Domain, ".ru")
 	ruDirect := st.DirectRu && (ruDomain && !o.disabled("ru_direct_domains", ".ru") ||
 		f.Domain == "mail.yandex.ru" && (!o.disabled("ru_direct_domains", "yandex.ru") || !o.disabled("ru_direct_domains", f.Domain)))
-	ruCIDR := st.DirectRu && f.Domain == "mail.yandex.ru" && !o.disabled("ru_direct_cidrs", "77.88.0.0/18")
+	ruCIDR := st.DirectRu && f.MixedInbound == "" && f.Domain == "mail.yandex.ru" && !o.disabled("ru_direct_cidrs", "77.88.0.0/18")
 
 	// Системный резолвер Windows не наследует маршрут процесса.
 	switch {
 	case f.Domain == "":
 		f.ExpectDNS = ""
+	case customDNS != "":
+		f.ExpectDNS = customDNS
+	case f.Domain == "openai.ru" && o.BlockRuAIMirrors && !o.disabled("ai_ru_block", f.Domain):
+		f.ExpectDNS = "reject"
+	case ruDirect || ruDomain && !st.DirectRu && whitelist:
+		f.ExpectDNS = "dns-ru"
 	case active && f.ProcessPath == rocketLeaguePath, autoDirect:
 		f.ExpectDNS = "dns-direct"
 		if st.DPI.UseRemoteDNS {
@@ -176,12 +188,6 @@ func (o SuiteOptions) applyExpectations(f *sim.FlowRequest) {
 		}
 	case forceVPN:
 		f.ExpectDNS = "dns-remote"
-	case customDNS != "":
-		f.ExpectDNS = customDNS
-	case f.Domain == "openai.ru" && o.BlockRuAIMirrors && !o.disabled("ai_ru_block", f.Domain):
-		f.ExpectDNS = "reject"
-	case ruDirect || ruDomain && !st.DirectRu && whitelist:
-		f.ExpectDNS = "dns-ru"
 	case st.EnableFakeDNS && !st.DPI.Enabled && !whitelist && st.PerApp.Mode != "blacklist":
 		f.ExpectDNS = "dns-fake"
 	default:
@@ -192,15 +198,13 @@ func (o SuiteOptions) applyExpectations(f *sim.FlowRequest) {
 	switch {
 	case f.ExpectDNS == "reject":
 		f.ExpectPath = "reject"
-	case st.PerApp.Mode == "blacklist" && selected:
-		f.ExpectPath = "direct"
-	case forceVPN:
-		f.ExpectPath = "vpn"
-	case autoDirect:
-		f.ExpectPath = "direct"
 	case custom != "":
 		f.ExpectPath = custom
-	case ruDirect || ruCIDR, whitelist && !selected:
+	case st.PerApp.Mode == "blacklist" && selected, ruDirect || ruCIDR:
+		f.ExpectPath = "direct"
+	case whitelist && selected, forceVPN:
+		f.ExpectPath = "vpn"
+	case autoDirect, whitelist && !selected:
 		f.ExpectPath = "direct"
 	default:
 		f.ExpectPath = "vpn"

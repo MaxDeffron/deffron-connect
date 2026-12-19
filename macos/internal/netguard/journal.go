@@ -30,6 +30,7 @@ type GuardJournal struct {
 	PrevProxyEnable   uint64                  `json:"prev_proxy_enable,omitempty"`
 	PrevProxyServer   string                  `json:"prev_proxy_server,omitempty"`
 	PrevProxyOverride string                  `json:"prev_proxy_override,omitempty"`
+	MacProxyBypass    []string                `json:"mac_proxy_bypass,omitempty"`
 	MacProxyBackups   []MacServiceProxyBackup `json:"mac_proxy_backups,omitempty"`
 	TunActive         bool                    `json:"tun_active"`
 	TunInterfaceName  string                  `json:"tun_interface_name,omitempty"`

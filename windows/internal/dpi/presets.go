@@ -3,7 +3,7 @@ package dpi
 import (
 	"encoding/json"
 	"fmt"
-	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -61,13 +61,13 @@ func ListPresets(zapretRoot string) ([]model.DPIPresetInfo, error) {
 	}
 	var out []model.DPIPresetInfo
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".bat") {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(e.Name()), "service") {
+		if !e.Type().IsRegular() || !strings.HasSuffix(strings.ToLower(e.Name()), ".bat") {
 			continue
 		}
 		id := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+		if !ValidPresetID(id) {
+			continue
+		}
 		raw, _ := os.ReadFile(filepath.Join(stratDir, e.Name()))
 		usesTS := batContainsFoolingTS(string(raw))
 		out = append(out, model.DPIPresetInfo{
@@ -129,6 +129,9 @@ func naturalLess(a, b string) bool {
 // PrepareCommand собирает динамические списки в runtimeDir с учётом выбранных категорий DPI
 // и формирует изолированный массив аргументов winws.exe.
 func PrepareCommand(zapretRoot, runtimeDir string, spec LaunchSpec) (exePath string, args []string, err error) {
+	if err := ValidateLaunchSpec(spec); err != nil {
+		return "", nil, err
+	}
 	enGames, enDiscord, enYouTube, enWeb, autoFixTS := spec.normalizedCategories()
 	if !enGames && !enDiscord && !enYouTube && !enWeb && len(spec.CustomDomains) == 0 {
 		return "", nil, fmt.Errorf("включите хотя бы одну категорию обхода DPI (например Discord или Игры)")
@@ -145,12 +148,8 @@ func PrepareCommand(zapretRoot, runtimeDir string, spec LaunchSpec) (exePath str
 		presetID = "general"
 	}
 	batPath := filepath.Join(zapretRoot, "strategies", presetID+".bat")
-	if _, statErr := os.Stat(batPath); statErr != nil {
-		batPath = filepath.Join(zapretRoot, "strategies", "general.bat")
-		presetID = "general"
-		if _, err2 := os.Stat(batPath); err2 != nil {
-			return "", nil, fmt.Errorf("файл стратегии DPI не найден: %s", presetID)
-		}
+	if info, err := os.Lstat(batPath); err != nil || !info.Mode().IsRegular() {
+		return "", nil, fmt.Errorf("файл стратегии DPI не найден: %s", presetID)
 	}
 
 	dpiRuntimeDir := filepath.Join(runtimeDir, "dpi")
@@ -169,6 +168,10 @@ func PrepareCommand(zapretRoot, runtimeDir string, spec LaunchSpec) (exePath str
 	}
 	parsedArgs, err := parseStrategyBatArgs(string(batBytes), binDir, runtimeListsDir, effectiveGF)
 	if err != nil {
+		return "", nil, err
+	}
+
+	if err := checkStrategyArgs(parsedArgs, binDir, runtimeListsDir); err != nil {
 		return "", nil, err
 	}
 
@@ -337,28 +340,31 @@ func stageRuntimeLists(srcListsDir, dstListsDir string, spec LaunchSpec, enGames
 
 	// 7. ipset-exclude-user.txt
 	excl := []string{"127.0.0.0/8", "172.20.0.0/30", "198.18.0.0/15"}
-	seenIP := map[string]bool{}
-	for _, rawIP := range spec.ExcludeServerIPs {
-		clean := strings.TrimSpace(rawIP)
-		if clean == "" {
-			continue
-		}
-		if strings.Contains(clean, "/") {
-			if !seenIP[clean] {
-				seenIP[clean] = true
-				excl = append(excl, clean)
+	excl = append(excl, serverPrefixes(spec.ExcludeServerIPs)...)
+	return os.WriteFile(filepath.Join(dstListsDir, "ipset-exclude-user.txt"), []byte(strings.Join(excl, "\n")+"\n"), 0o600)
+}
+
+func serverPrefixes(values []string) []string {
+	var prefixes []string
+	seen := make(map[netip.Prefix]bool)
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		p, err := netip.ParsePrefix(v)
+		if err != nil {
+			addr, err := netip.ParseAddr(v)
+			if err != nil || addr.Zone() != "" {
+				continue
 			}
-			continue
+			addr = addr.Unmap()
+			p = netip.PrefixFrom(addr, addr.BitLen())
 		}
-		if ip := net.ParseIP(clean); ip != nil && ip.To4() != nil {
-			cidr := ip.String() + "/32"
-			if !seenIP[cidr] {
-				seenIP[cidr] = true
-				excl = append(excl, cidr)
-			}
+		p = p.Masked()
+		if !seen[p] {
+			seen[p] = true
+			prefixes = append(prefixes, p.String())
 		}
 	}
-	return os.WriteFile(filepath.Join(dstListsDir, "ipset-exclude-user.txt"), []byte(strings.Join(excl, "\n")+"\n"), 0o600)
+	return prefixes
 }
 
 func parseStrategyBatArgs(batContent, binDir, listsDir, gameFilterMode string) ([]string, error) {

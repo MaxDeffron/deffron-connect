@@ -1,19 +1,23 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { api } from '../api/client';
 import { DiscoveredApp } from '../types/api';
+import { Dialog } from './DebugModal';
 import { IconCheck, IconFolder, IconGrid, IconPlus, IconRefresh } from './Icons';
 
 interface Props {
   existingValues: Set<string>;
+  saving?: boolean;
   onAdd: (app: DiscoveredApp) => void;
   onClose: () => void;
 }
 
 type CategoryFilter = 'all' | 'game' | 'running' | 'installed';
 
-export const AppPickerModal: React.FC<Props> = ({ existingValues, onAdd, onClose }) => {
+export const AppPickerModal: React.FC<Props> = ({ existingValues, saving, onAdd, onClose }) => {
   const { t } = useI18n();
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [error, setError] = useState('');
   const [apps, setApps] = useState<DiscoveredApp[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
@@ -21,9 +25,12 @@ export const AppPickerModal: React.FC<Props> = ({ existingValues, onAdd, onClose
 
   const loadApps = async () => {
     setLoading(true);
+    setError('');
     try {
       const res = await api.scanSystemApps();
       setApps(res.apps || []);
+    } catch (e: any) {
+      setError(e.message);
     } finally {
       setLoading(false);
     }
@@ -48,8 +55,9 @@ export const AppPickerModal: React.FC<Props> = ({ existingValues, onAdd, onClose
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-dialog" style={{ width: 'min(860px, 94vw)' }} onClick={(e) => e.stopPropagation()}>
+    <Dialog title={t('Выбор приложений')} onClose={onClose} initialFocus={searchInput} dismissOnBackdrop>
+      <div className="app-picker">
+        {error && <div role="alert">{error}</div>}
         <div className="between">
           <div>
             <div className="panel-title">{t('Выбор приложений')}</div>
@@ -69,27 +77,31 @@ export const AppPickerModal: React.FC<Props> = ({ existingValues, onAdd, onClose
         </div>
 
         <div className="between">
-          <div className="row" role="tablist">
+          <div className="row" role="group" aria-label={t('Источник')}>
             <button
               className={`btn btn-sm ${category === 'all' ? 'btn-primary' : ''}`}
+              aria-pressed={category === 'all'}
               onClick={() => setCategory('all')}
             >
               {t('Все')} ({apps.length})
             </button>
             <button
               className={`btn btn-sm ${category === 'game' ? 'btn-primary' : ''}`}
+              aria-pressed={category === 'game'}
               onClick={() => setCategory('game')}
             >
               {t('Игры')} ({apps.filter((a) => a.category === 'game').length})
             </button>
             <button
               className={`btn btn-sm ${category === 'running' ? 'btn-primary' : ''}`}
+              aria-pressed={category === 'running'}
               onClick={() => setCategory('running')}
             >
               {t('Запущенные')} ({apps.filter((a) => a.category === 'running').length})
             </button>
             <button
               className={`btn btn-sm ${category === 'installed' ? 'btn-primary' : ''}`}
+              aria-pressed={category === 'installed'}
               onClick={() => setCategory('installed')}
             >
               {t('Установленные')}
@@ -102,7 +114,8 @@ export const AppPickerModal: React.FC<Props> = ({ existingValues, onAdd, onClose
             placeholder={t('Поиск по названию или пути')}
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            autoFocus
+            ref={searchInput}
+            aria-label={t('Поиск по названию или пути')}
           />
         </div>
 
@@ -166,7 +179,7 @@ export const AppPickerModal: React.FC<Props> = ({ existingValues, onAdd, onClose
                             <span>{t('В списке')}</span>
                           </span>
                         ) : (
-                          <button className="btn btn-sm btn-primary" onClick={() => onAdd(app)}>
+                          <button className="btn btn-sm btn-primary" disabled={saving} onClick={() => onAdd(app)}>
                             <IconPlus size={11} />
                             <span>{t('Добавить')}</span>
                           </button>
@@ -180,6 +193,6 @@ export const AppPickerModal: React.FC<Props> = ({ existingValues, onAdd, onClose
           </table>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 };

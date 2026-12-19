@@ -2,6 +2,7 @@ package openvpn
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"time"
@@ -12,15 +13,24 @@ import (
 
 // Fingerprint строит детерминированную сигнатуру состояния OpenVPN для отслеживания изменений.
 func Fingerprint(st *configgen.OpenVPNRuntimeState) string {
-	if st == nil || !st.AdapterUp {
+	if st == nil {
 		return "down"
 	}
+	gateway := strings.Join(append([]string{st.ServerIP}, st.GatewayIPs...), ",")
+	if !st.AdapterUp {
+		if gateway == "" {
+			return "down"
+		}
+		return "down|" + gateway
+	}
+	policies, _ := json.Marshal(st.DomainResolvers) // JSON orders map keys and preserves per-policy priority.
 	return strings.Join([]string{
-		"up",
+		"up", gateway,
 		st.InterfaceName,
 		strings.Join(st.RoutesCIDR, ","),
 		strings.Join(st.DNSServers, ","),
 		strings.Join(st.DNSSuffixes, ","),
+		string(policies),
 	}, "|")
 }
 
@@ -100,6 +110,9 @@ func (w *Watcher) loop(ctx context.Context, getSettings func() model.AppSettings
 				return
 			}
 			st := DetectLiveOpenVPN(settings)
+			if ctx.Err() != nil {
+				return
+			}
 			fp := Fingerprint(st)
 
 			w.mu.Lock()

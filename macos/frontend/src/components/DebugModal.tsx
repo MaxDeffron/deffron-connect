@@ -1,24 +1,34 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
 import { api, ConfigCheck } from '../api/client';
 import { APP_VERSION, BRAND_CONFIG } from '../brand/brandConfig';
 import { IconCheck, IconCopy, IconLifeBuoy, IconRefresh, IconTerminal } from './Icons';
 
-function Dialog({ title, onClose, children, compact = false }: {
+export function Dialog({ title, onClose, children, compact = false, initialFocus, dismissOnBackdrop }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
   compact?: boolean;
+  initialFocus?: React.RefObject<HTMLElement>;
+  dismissOnBackdrop?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current!;
     if (dialog.showModal) dialog.showModal();
     else dialog.open = true;
+    initialFocus?.current?.focus();
+    // Close while still mounted so the browser can return focus to the opener.
     return () => dialog.close?.();
-  }, []);
+  }, [initialFocus]);
+
   return (
     <dialog ref={ref} aria-label={title} onCancel={onClose}
+      onClick={event => {
+        if (!dismissOnBackdrop || event.target !== event.currentTarget) return;
+        const { left, top, right, bottom } = event.currentTarget.getBoundingClientRect();
+        if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) onClose();
+      }}
       className={`modal-dialog tools-dialog${compact ? ' compact' : ''}`}>
       {children}
     </dialog>

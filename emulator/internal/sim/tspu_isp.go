@@ -126,7 +126,7 @@ func (e *Engine) TraceFlow(req FlowRequest) FlowTrace {
 				tr.DPIFoolingMode = prof.Fooling
 				tr.DeliveredOK = false
 				tr.Issues = append(tr.Issues, fmt.Sprintf(
-					"TUN_DPI_COLLISION: профиль #%d затрагивает трафик внутри myvpn-tun (IfIdx=%d)",
+					"TUN_DPI_COLLISION: профиль #%d затрагивает трафик внутри deffron-tun (IfIdx=%d)",
 					prof.Index, e.Host.MyVPNTunIfIdx,
 				))
 			}

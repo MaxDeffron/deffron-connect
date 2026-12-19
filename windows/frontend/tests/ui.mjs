@@ -77,6 +77,208 @@ async function checkWindowAndDNS(page) {
   await page.getByText(/direct resolver sees/).waitFor();
 }
 
+async function checkSettingsDrafts(page, settings, saves) {
+  const checkbox = name => page.getByRole('checkbox', { name, exact: true });
+  const toggle = name => checkbox(name).locator('..').click();
+  const port = page.getByRole('spinbutton', { name: 'Local proxy port' });
+  const mtu = page.getByRole('spinbutton', { name: 'TUN interface MTU' });
+  const strict = checkbox('Strict routing');
+  const save = page.getByRole('button', { name: 'Save settings' });
+  const draftDomains = page.getByPlaceholder('corp.example.com, intranet.example.com');
+  const startup = 'Open the app at Windows sign-in';
+  const service = 'Start the service with Windows';
+  const settingsTab = page.locator('.nav-item').last();
+
+  settings.strict_route = true;
+  settings.per_app = structuredClone(fixtures.settings.per_app);
+  await page.reload();
+  await settingsTab.click();
+  assert.equal(await port.inputValue(), '20808');
+  await port.fill('21671');
+  await toggle('OpenVPN compatibility');
+  await draftDomains.fill('internal.test, project.test');
+  settings.direct_ru = true; // Another operation changed an untouched setting.
+  await toggle(startup);
+  await page.getByText('App startup enabled').waitFor();
+  assert.deepEqual(saves.at(-1), { launch_on_startup: true });
+  assert.equal(settings.mixed_port, 20808);
+  assert.equal(settings.openvpn.enabled, false);
+  assert.equal(await port.inputValue(), '21671');
+  assert.equal(await draftDomains.inputValue(), 'internal.test, project.test');
+  assert.ok(await checkbox('Direct .ru and Russian routes').isChecked());
+
+  await toggle(service);
+  await page.getByText(/will start with/).waitFor();
+  assert.deepEqual(saves.at(-1), { service_autostart: true });
+  assert.equal(await port.inputValue(), '21671');
+  for (const bad of ['', '1', '20808.5', '65536', '29090']) {
+    await port.fill(bad);
+    assert.equal(await port.getAttribute('aria-invalid'), 'true');
+    assert.ok(await save.isDisabled());
+  }
+  await port.fill('21671');
+  await save.click();
+  await page.getByText('Settings saved').waitFor();
+  assert.deepEqual(saves.at(-1), {
+    mixed_port: 21671,
+    openvpn: { enabled: true, custom_domains: ['internal.test', 'project.test'] },
+  });
+  await page.reload();
+  await settingsTab.click();
+  assert.equal(await port.inputValue(), '21671');
+  assert.ok(await checkbox(startup).isChecked());
+  assert.equal(await draftDomains.inputValue(), 'internal.test, project.test');
+  await toggle('OpenVPN compatibility');
+  await save.click();
+  await page.getByText('Settings saved').waitFor();
+  assert.deepEqual(saves.at(-1), { openvpn: { enabled: false } });
+  assert.ok(await strict.isEnabled());
+
+  await page.locator('.nav-item').first().click();
+  await page.getByRole('combobox', { name: 'Network mode' }).selectOption('system_proxy');
+  const scope = page.getByText(/Rules apply only to traffic/);
+  await scope.waitFor();
+  assert.deepEqual(saves.at(-1), { mode: 'system_proxy' });
+  assert.doesNotMatch(await page.locator('body').innerText(), /entire (PC|Mac)/i);
+  if (shots) await page.screenshot({ animations: 'disabled', path: shots + '/proxy-scope-en-900x600.png' });
+  await settingsTab.click();
+  assert.ok(await scope.isVisible());
+  assert.ok(await strict.isDisabled());
+  assert.ok(await mtu.isDisabled());
+  assert.ok(await port.isEnabled());
+  assert.ok(settings.strict_route);
+  settings.mode = 'tun';
+}
+
+async function checkAppRouting(page, settings, saves) {
+  const apps = page.locator('.nav-item').nth(2);
+  const connections = page.locator('.nav-item').nth(-2);
+  const add = page.getByRole('button', { name: 'Add app', exact: true });
+  const picker = page.getByRole('dialog', { name: 'Select apps' });
+  const prior = [true, false].map((enabled, i) => ({
+    id: String(i), name: 'Existing ' + i, value: 'existing' + i, kind: 'exe', enabled,
+  }));
+  const modes = { global: 'No app filter', whitelist: 'Only selected apps use VPN', blacklist: 'Selected apps bypass VPN' };
+  fixtures['perapp/scan'].apps = [{ kind: 'exe', value: 'picked', name: 'Picked app', category: 'installed' }];
+  fixtures.connections.connections = [{ id: '1', process: 'worker', network: 'tcp', chains: ['direct'] }];
+
+  for (const [mode, label] of Object.entries(modes)) {
+    const original = { id: 'saved', name: 'Saved', mode: mode === 'global' ? 'whitelist' : mode, targets: prior };
+    const other = { id: 'another', name: 'Another', mode: 'blacklist', targets: [] };
+    settings.per_app = { mode, targets: prior, active_preset_id: 'saved', presets: [original, other] };
+    const before = saves.length;
+    await page.reload();
+    await page.locator('.nav-item').nth(1).click();
+    if (mode === 'blacklist') {
+      await page.getByText('Active VPN exclusions (1)').waitFor();
+      await page.getByRole('row').filter({ hasText: 'Existing 1' }).getByText('Off').waitFor();
+    } else {
+      assert.equal(await add.count(), 0);
+      await page.getByRole('button', { name: 'Manage apps' }).click();
+      assert.equal(await page.getByRole('button', { name: label }).getAttribute('aria-pressed'), 'true');
+    }
+    assert.equal(saves.length, before);
+    await add.click();
+    const row = picker.getByRole('row').filter({ hasText: 'Picked app' });
+    await row.getByRole('button', { name: 'Add', exact: true }).click();
+    await row.getByText('Added', { exact: true }).waitFor();
+    await picker.getByRole('button', { name: 'Done' }).click();
+    assert.equal(saves.length, before + 1);
+    assert.deepEqual(Object.keys(saves.at(-1)), ['per_app']);
+    assert.equal(settings.per_app.mode, mode);
+    assert.deepEqual(settings.per_app.targets.slice(0, 2), prior);
+    assert.deepEqual(settings.per_app.presets[1], other);
+    if (mode === 'global') assert.deepEqual(settings.per_app.presets[0], original);
+    else assert.equal(settings.per_app.presets[0].targets.length, 3);
+
+    await connections.click();
+    await page.getByRole('button', { name: '.exe', exact: true }).click();
+    await page.getByText(/worker.*(?:added to|Choose a mode)/).waitFor();
+    assert.equal(saves.length, before + 2);
+    assert.deepEqual(settings.per_app.targets.map(t => t.value), ['existing0', 'existing1', 'picked', 'worker']);
+    assert.equal(settings.per_app.mode, mode);
+    assert.deepEqual(settings.per_app.presets[1], other);
+    if (mode === 'global') assert.deepEqual(settings.per_app.presets[0], original);
+    else assert.equal(settings.per_app.presets[0].targets.length, 4);
+
+    await page.reload();
+    await apps.click();
+    assert.equal(await page.getByRole('button', { name: label }).getAttribute('aria-pressed'), 'true');
+    assert.equal(await page.locator('tbody tr').count(), 4);
+    assert.equal(await page.getByRole('checkbox', { name: 'Existing 1' }).isChecked(), false);
+    if (mode === 'global') {
+      assert.equal(settings.per_app.active_preset_id, '');
+      await page.getByRole('button', { name: modes.blacklist }).click();
+      await page.getByRole('button', { name: modes.blacklist, pressed: true }).waitFor();
+      assert.deepEqual(settings.per_app.targets.map(t => t.value), ['existing0', 'existing1', 'picked', 'worker']);
+      assert.deepEqual(settings.per_app.presets[0], original);
+    }
+    if (mode === 'whitelist') {
+      const saved = structuredClone(settings.per_app.presets[0]);
+      await page.getByRole('button', { name: modes.blacklist }).click();
+      await page.getByText(/The new mode starts with an empty list/).waitFor();
+      assert.deepEqual(settings.per_app.presets[0], saved);
+      assert.deepEqual(settings.per_app.targets, []);
+      assert.equal(settings.per_app.active_preset_id, '');
+      await page.reload();
+      await apps.click();
+      await page.getByRole('combobox', { name: 'Preset' }).selectOption('saved');
+      await page.getByText('Picked app', { exact: true }).waitFor();
+      assert.equal(settings.per_app.mode, 'whitelist');
+      assert.deepEqual(settings.per_app.targets, saved.targets);
+    }
+  }
+  fixtures.connections.connections = [];
+  fixtures['perapp/scan'].apps = [];
+}
+
+async function checkNodeClicks(page) {
+  const status = { ...fixtures.status, active_profile_id: 'demo' };
+  const calls = [];
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const handle = async route => {
+    const req = route.request();
+    switch (new URL(req.url()).pathname) {
+      case '/api/profiles': return route.fulfill({ json: { profiles: [demoProfile] } });
+      case '/api/status': return route.fulfill({ json: status });
+      case '/api/nodes/select':
+        calls.push(req.postDataJSON().node_tag);
+        await held;
+        status.selected_node_tag = req.postDataJSON().node_tag;
+        return route.fulfill({ json: { ok: true } });
+      case '/api/connect':
+        calls.push('connect');
+        status.state = 'connected';
+        return route.fulfill({ json: status });
+      case '/api/ip': return route.fulfill({ json: { ip: '203.0.113.8', via_vpn: true } });
+      default: return route.fallback();
+    }
+  };
+
+  await page.route('http://ui.test/api/**', handle);
+  await page.reload();
+  const nodes = page.locator('.node-name');
+  const select = page.waitForRequest('**/api/nodes/select');
+  await nodes.first().dblclick();
+  await select;
+  assert.deepEqual(calls, ['Amsterdam']);
+  release();
+  const connected = page.getByRole('button', { name: 'Disconnect', exact: true });
+  await connected.waitFor();
+  assert.deepEqual(calls, ['Amsterdam', 'connect']);
+  await nodes.first().dblclick();
+  await nodes.nth(1).dblclick();
+  await page.locator('.server-tag').getByText('Frankfurt', { exact: true }).waitFor();
+  await connected.waitFor();
+  assert.deepEqual(calls, ['Amsterdam', 'connect', 'Frankfurt']);
+  await page.getByText('Auto-select by latency').dblclick();
+  await page.locator('.server-tag').getByText('auto', { exact: true }).waitFor();
+  await connected.waitFor();
+  assert.deepEqual(calls, ['Amsterdam', 'connect', 'Frankfurt', 'auto']);
+  await page.unroute('http://ui.test/api/**', handle);
+}
+
 async function checkExternalIP(page, settings) {
   const status = { ...fixtures.status, active_profile_id: 'demo' };
   const node = { id: 'north', tag: 'north', name: 'North', server: 'north.test', port: 443, protocol: 'tls', last_ping_ms: 64 };
@@ -113,10 +315,10 @@ async function checkExternalIP(page, settings) {
   };
   const unavailable = page.getByRole('button', { name: 'IP check unavailable', disabled: true });
   const refresh = page.getByTitle('Refresh public IP');
-  const retry = page.getByRole('button', { name: /VPN IP.*Check failed. Retry/ });
+  const retry = page.getByRole('button', { name: /VPN exit IP.*Check failed. Retry/ });
   const masked = page.getByText('20*.***.***.*** · NL', { exact: true });
   const waitForCheck = async () => {
-    await page.getByRole('button', { name: /VPN IP.*checking/, disabled: true }).waitFor();
+    await page.getByRole('button', { name: /VPN exit IP.*checking/, disabled: true }).waitFor();
     assert.doesNotMatch(await page.locator('main').innerText(), /203\.0\.113|198\.51\.100/);
     await page.clock.fastForward(700);
   };
@@ -130,7 +332,7 @@ async function checkExternalIP(page, settings) {
   await page.getByRole('button', { name: /Network IP.*19\*.*US/ }).click();
   await page.getByText(direct.ip + ' · US').waitFor();
 
-  // Hold a direct result across a connection change. It must never replace the VPN IP.
+  // Hold a direct result across a connection change. It must never replace the VPN exit IP.
   let finishDirect;
   answer = new Promise(resolve => { finishDirect = resolve; });
   const delayed = page.waitForRequest('**/api/ip?via=direct');
@@ -144,11 +346,11 @@ async function checkExternalIP(page, settings) {
   await waitForCheck();
   await masked.waitFor();
   finishDirect(direct);
-  const vpnButton = page.getByRole('button', { name: /VPN IP.*NL/ });
+  const vpnButton = page.getByRole('button', { name: /VPN exit IP.*NL/ });
   assert.equal(await vpnButton.getAttribute('aria-pressed'), 'false');
   assert.match(await vpnButton.getAttribute('title'), /Show IP.*Apps.*different IP/);
   await page.locator('.language-switch [lang=ru]').click();
-  await page.getByRole('button', { name: /IP VPN.*NL/ }).waitFor();
+  await page.getByRole('button', { name: /Выходной IP VPN.*NL/ }).waitFor();
   assert.ok(await page.locator('main').evaluate(n => n.scrollWidth <= n.clientWidth));
   if (shots) {
     await page.mouse.move(0, 0);
@@ -186,18 +388,47 @@ async function checkExternalIP(page, settings) {
   await updateStatus({ state: 'stopping' });
   await unavailable.waitFor();
   await updateStatus({ state: 'error' });
-  await page.getByText('Could not start the core', { exact: true }).waitFor();
+  await page.getByText('Connection error', { exact: true }).waitFor();
   await unavailable.waitFor();
   await updateStatus({ state: 'disconnected' });
   await manual.waitFor();
   answer = vpn;
   await manual.click();
   await page.getByRole('button', { name: /Network IP.*Check failed. Retry/ }).waitFor();
+  await updateStatus({ state: 'connected', core_warning: 'Не удалось проверить состояние ядра VPN' });
+  await page.locator('.tunnel-panel').getByText('VPN status unknown').waitFor();
+  await unavailable.waitFor();
+  await page.getByRole('button', { name: 'Disconnect', exact: true }).waitFor();
+  assert.equal(await page.locator('.tunnel-panel .status-dot.online').count(), 0);
+  const recovery = page.getByText(/Crash recovery.*Restored the previous Windows proxy settings.*Cleared records/);
+  await updateStatus({
+    core_warning: '',
+    proxy_warning: 'Не удалось включить системный прокси: E123',
+    self_heal_triggered: 'Восстановлены прежние настройки прокси Windows; Очищены записи завершённого сеанса VPN',
+  });
+  const proxyWarning = page.getByRole('alert').filter({ hasText: 'Could not enable the system proxy: E123' });
+  await proxyWarning.waitFor();
+  await waitForCheck();
+  await masked.waitFor();
+  await recovery.locator('..').getByRole('button', { name: 'Close' }).click();
+  await updateStatus({});
+  await page.clock.fastForward(5000);
+  assert.equal(await recovery.count(), 0);
+  assert.ok(await proxyWarning.isVisible());
+  await updateStatus({ state: 'error', proxy_warning: '', last_error: 'Ядро VPN остановлено: exit status 1' });
+  await page.getByText('The VPN core stopped: exit status 1').waitFor();
+  await unavailable.waitFor();
+  assert.equal(await proxyWarning.count(), 0);
+  await updateStatus({ last_error: 'сервер подписки вернул HTTP 404 (профиль demo)' });
+  await page.getByText('Subscription server returned HTTP 404 (profile demo)').waitFor();
+  await page.locator('.language-switch [lang=ru]').click();
+  await page.getByText('сервер подписки вернул HTTP 404 (профиль demo)').waitFor();
+  await page.locator('.language-switch [lang=en]').click();
   settings.dry_run_mode = true;
   await page.reload();
   await unavailable.waitFor();
   await page.clock.fastForward(2000);
-  assert.deepEqual(checks, ['POST direct', 'POST direct', ...Array(7).fill('POST vpn'), 'POST direct']);
+  assert.deepEqual(checks, ['POST direct', 'POST direct', ...Array(7).fill('POST vpn'), 'POST direct', 'POST vpn']);
 }
 
 const clientName = 'Deffron Connect';
@@ -269,18 +500,32 @@ try {
   page.on('pageerror', err => issues.push(String(err)));
   page.on('console', msg => { if (msg.type() === 'error') issues.push(msg.text()); });
   page.on('response', res => { if (res.status() >= 400) issues.push(res.url()); });
-  let settings = structuredClone(fixtures.settings);
+  const settings = structuredClone(fixtures.settings);
+  const saves = [];
   let checkResult = 'empty';
+  let debugLanguage = 'en';
   await page.route('**/*', route => {
     const { origin, pathname } = new URL(route.request().url());
     if (origin === 'http://ui.test' && pathname === '/api/debug-bundle' && route.request().method() === 'GET') {
-      return route.fulfill({ json: { bundle: '# MyVPN Safe Debug Bundle\n\n- State: disconnected\n- Service: idle\n- Recent errors: 0', copied: false } });
+      assert.equal(new URL(route.request().url()).searchParams.get('lang'), debugLanguage);
+      return route.fulfill({ json: { bundle: '# Deffron Connect Safe Debug Bundle\n\n- State: disconnected\n- Service: idle\n- Recent errors: 0', copied: false } });
     }
     if (origin === 'http://ui.test' && pathname === '/api/check-config' && route.request().method() === 'POST') {
       return route.fulfill({ json: { result: checkResult, routes: 11, dns: 5 } });
     }
     if (origin === 'http://ui.test' && pathname === '/api/settings') {
-      if (route.request().method() === 'POST') settings = route.request().postDataJSON();
+      if (route.request().method() === 'POST') {
+        const patch = route.request().postDataJSON();
+        saves.push(structuredClone(patch));
+        // Mirror the server's partial settings updates and active preset sync.
+        for (const [key, value] of Object.entries(patch)) {
+          if (key === 'openvpn' || key === 'dpi') Object.assign(settings[key], value);
+          else settings[key] = value;
+        }
+        const { mode, targets, presets, active_preset_id } = settings.per_app;
+        const active = presets.find(preset => preset.id === active_preset_id);
+        if (active && mode !== 'global') Object.assign(active, { mode, targets: structuredClone(targets) });
+      }
       return route.fulfill({ json: settings });
     }
     if (origin === 'http://ui.test' && route.request().method() === 'GET') {
@@ -337,10 +582,23 @@ try {
       }
     }
   }
-  await page.getByText('DPI bypass', { exact: true }).click();
+  await page.locator('.nav-item').nth(2).click();
   await page.getByRole('button', { name: 'Add app', exact: true }).click();
-  await page.getByText('Select apps', { exact: true }).waitFor();
-  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  const picker = page.getByRole('dialog', { name: 'Select apps' });
+  const search = picker.getByRole('textbox', { name: 'Search by name or path' });
+  await search.waitFor();
+  assert.ok(await search.evaluate(el => el === document.activeElement));
+  await page.keyboard.press('Shift+Tab');
+  assert.ok(await picker.evaluate(el => el.contains(document.activeElement)));
+  await page.locator('.nav-item').first().evaluate(el => el.focus());
+  assert.ok(await picker.evaluate(el => el.contains(document.activeElement)));
+  await page.keyboard.press('Escape');
+  await picker.waitFor({ state: 'detached' });
+  const add = page.getByRole('button', { name: 'Add app', exact: true });
+  assert.ok(await add.evaluate(el => el === document.activeElement));
+  await add.click();
+  await picker.getByRole('button', { name: 'Done', exact: true }).click();
+  assert.ok(await add.evaluate(el => el === document.activeElement));
   await page.locator('.nav-item').nth(4).click();
   const draft = page.locator('textarea');
   await draft.fill('Пример draft');
@@ -375,14 +633,15 @@ try {
   await dialog.getByText('Diagnostics copied to clipboard').waitFor();
   const copied = await page.evaluate(() => window.copied);
   assert.match(copied, /check=ok routes=11 dns=5/);
-  assert.ok(copied.startsWith(clientName + ' v'));
-  assert.match(copied, /MyVPN Safe Debug Bundle/);
+  assert.ok(copied.startsWith(clientName + ' v1.2.1'));
+  assert.match(copied, /Deffron Connect Safe Debug Bundle/);
   await page.keyboard.press('Escape');
   await dialog.waitFor({ state: 'detached' });
   await page.getByRole('button', { name: 'Emergency network reset' }).click();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   await dialog.waitFor({ state: 'detached' });
   await page.locator('.language-switch [lang=ru]').click();
+  debugLanguage = 'ru';
   await page.getByRole('button', { name: 'Диагностика', exact: true }).click();
   checkResult = 'ports';
   await dialog.getByRole('button', { name: 'Проверить конфигурацию' }).click();
@@ -415,6 +674,9 @@ try {
   await page.getByText('Demo 3', { exact: true }).waitFor();
   assert.deepEqual(settings.per_app.targets, targets);
   await checkWindowAndDNS(page);
+  await checkSettingsDrafts(page, settings, saves);
+  await checkAppRouting(page, settings, saves);
+  await checkNodeClicks(page);
   await checkExternalIP(page, settings);
   await page.close();
   console.log(clientName, 'RU + EN, seven tabs, three window sizes');

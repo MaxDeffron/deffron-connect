@@ -166,9 +166,14 @@ func (r *Runner) Start(configBytes []byte) (int, error) {
 
 	// Привязываем дочерний процесс к Job Object с флагом KILL_ON_JOB_CLOSE:
 	// если наш клиент или служба внезапно упадут, ядро Windows мгновенно закроет sing-box и его TUN/WFP!
-	if job, jErr := assignKillOnCloseJob(cmd.Process.Pid); jErr == nil {
-		r.jobHandle = job
+	job, err := assignKillOnCloseJob(cmd.Process.Pid)
+	if err != nil {
+		// A child without a job could outlive this client or service.
+		killErr := cmd.Process.Kill()
+		_ = cmd.Wait()
+		return 0, errors.Join(fmt.Errorf("не удалось привязать sing-box к Job Object: %w", err), killErr)
 	}
+	r.jobHandle = job
 
 	now := time.Now()
 	doneCh := make(chan struct{})

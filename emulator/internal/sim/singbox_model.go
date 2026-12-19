@@ -51,16 +51,19 @@ func (r *ruleList[T]) UnmarshalJSON(b []byte) error {
 }
 
 type sbDNSRule struct {
-	DisableCache bool             `json:"disable_cache"`
-	Domain       listable[string] `json:"domain"`
-	DomainSuffix listable[string] `json:"domain_suffix"`
-	DomainRegex  listable[string] `json:"domain_regex"`
-	ProcessName  listable[string] `json:"process_name"`
-	ProcessPath  listable[string] `json:"process_path"`
-	ProcessRegex listable[string] `json:"process_path_regex"`
-	Action       string           `json:"action"`
-	Server       string           `json:"server"`
-	Strategy     string           `json:"strategy"`
+	MatchResponse bool             `json:"match_response"`
+	ResponseCode  string           `json:"response_rcode"`
+	Timeout       string           `json:"timeout"`
+	DisableCache  bool             `json:"disable_cache"`
+	Domain        listable[string] `json:"domain"`
+	DomainSuffix  listable[string] `json:"domain_suffix"`
+	DomainRegex   listable[string] `json:"domain_regex"`
+	ProcessName   listable[string] `json:"process_name"`
+	ProcessPath   listable[string] `json:"process_path"`
+	ProcessRegex  listable[string] `json:"process_path_regex"`
+	Action        string           `json:"action"`
+	Server        string           `json:"server"`
+	Strategy      string           `json:"strategy"`
 }
 
 type sbRouteRule struct {
@@ -127,8 +130,17 @@ func LoadSingBoxFromJSON(configBytes []byte, singBoxExePath string) (*SingBoxMod
 			return nil, fmt.Errorf("route.rules[%d]: некорректное регулярное выражение", i)
 		}
 	}
+	evaluating := false
 	for i, r := range doc.DNS.Rules {
-		if r.Action != "reject" && ((r.Action != "" && r.Action != "route") || r.Server == "") {
+		if r.Action == "respond" {
+			hasFilters := len(r.Domain)+len(r.DomainSuffix)+len(r.DomainRegex)+len(r.ProcessName)+len(r.ProcessPath)+len(r.ProcessRegex) > 0
+			if !r.MatchResponse || (r.ResponseCode != "NOERROR" && r.ResponseCode != "NXDOMAIN") || !evaluating || hasFilters || r.Server != "" || r.Strategy != "" {
+				return nil, fmt.Errorf("unsupported DNS response condition at %d", i)
+			}
+			continue
+		}
+		evaluating = r.Action == "evaluate"
+		if r.MatchResponse || r.ResponseCode != "" || (r.Action != "reject" && ((r.Action != "" && r.Action != "route" && r.Action != "evaluate") || r.Server == "")) {
 			return nil, fmt.Errorf("dns.rules[%d]: требуется route с сервером или reject", i)
 		}
 		if !validRegexes(r.DomainRegex, r.ProcessRegex) {
@@ -165,6 +177,11 @@ func LoadSingBoxFromJSON(configBytes []byte, singBoxExePath string) (*SingBoxMod
 // ResolveDNS эмулирует DNS-запрос Windows (учитывая, что на Windows DNS-запрос шлёт системный svchost.exe / Dnscache,
 // а не сам процесс игры!). Возвращает выбранный DNS-сервер, ответ AAAA и возможный reject.
 func (m *SingBoxModel) ResolveDNS(domain string, hasAAAA bool) (server string, returnedIPv6 bool, rejected bool) {
+	return m.resolveWithResponse(domain, hasAAAA, "NOERROR")
+}
+
+// Synthetic status of the evaluated primary resolver, without any packets.
+func (m *SingBoxModel) resolveWithResponse(domain string, hasAAAA bool, rcode string) (string, bool, bool) {
 	if domain == "" {
 		return "", false, false
 	}
@@ -174,7 +191,15 @@ func (m *SingBoxModel) ResolveDNS(domain string, hasAAAA bool) (server string, r
 	cleanDom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
 	strategy := m.DNSStrategy
 
+	evaluated := ""
 	for _, r := range m.DNSRules {
+		if r.Action == "respond" {
+			if evaluated != "" && r.ResponseCode == rcode {
+				return evaluated, rcode == "NOERROR" && hasAAAA && strategy != "ipv4_only" && m.TUNHasIPv6, false
+			}
+			continue
+		}
+		evaluated = ""
 		// В Windows DNS-клиент — это svchost.exe (Dnscache), поэтому правила DNS по process_path игры НЕ срабатывают для обычных программ!
 		if len(r.ProcessName) > 0 || len(r.ProcessPath) > 0 || len(r.ProcessRegex) > 0 {
 			if !matchProc("svchost.exe", `C:\Windows\System32\svchost.exe`, r.ProcessName, r.ProcessPath, r.ProcessRegex) {
@@ -182,6 +207,10 @@ func (m *SingBoxModel) ResolveDNS(domain string, hasAAAA bool) (server string, r
 			}
 		}
 		if !matchDomainConditions(cleanDom, r.Domain, r.DomainSuffix, r.DomainRegex) {
+			continue
+		}
+		if r.Action == "evaluate" {
+			evaluated = r.Server
 			continue
 		}
 		if r.Action == "reject" {

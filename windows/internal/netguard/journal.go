@@ -8,20 +8,31 @@ import (
 	"time"
 )
 
+// Missing records absent registry values so recovery can remove keys we created.
+type proxyState struct {
+	Server   string
+	Override string
+	Enabled  uint32
+	Missing  uint8
+}
+
 // GuardJournal хранит маркер активных сетевых изменений на диске на случай внезапного сбоя ПК или процесса.
 type GuardJournal struct {
-	ProxyActive       bool      `json:"proxy_active"`
-	OurProxyAddress   string    `json:"our_proxy_address,omitempty"`
-	PrevProxyEnable   uint64    `json:"prev_proxy_enable"`
-	PrevProxyServer   string    `json:"prev_proxy_server,omitempty"`
-	PrevProxyOverride string    `json:"prev_proxy_override,omitempty"`
-	TunActive         bool      `json:"tun_active"`
-	TunInterfaceName  string    `json:"tun_interface_name,omitempty"`
-	SingBoxPID        int       `json:"sing_box_pid,omitempty"`
-	SingBoxExePath    string    `json:"sing_box_exe_path,omitempty"`
-	DPIActive         bool      `json:"dpi_active,omitempty"`
-	WinwsExePath      string    `json:"winws_exe_path,omitempty"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ProxyActive       bool        `json:"proxy_active"`
+	OurProxyAddress   string      `json:"our_proxy_address,omitempty"`
+	OurProxyOverride  string      `json:"our_proxy_override,omitempty"`
+	PrevProxyMissing  uint8       `json:"prev_proxy_missing,omitempty"`
+	PartialProxy      *proxyState `json:"partial_proxy,omitempty"`
+	PrevProxyEnable   uint64      `json:"prev_proxy_enable"`
+	PrevProxyServer   string      `json:"prev_proxy_server,omitempty"`
+	PrevProxyOverride string      `json:"prev_proxy_override,omitempty"`
+	TunActive         bool        `json:"tun_active"`
+	TunInterfaceName  string      `json:"tun_interface_name,omitempty"`
+	SingBoxPID        int         `json:"sing_box_pid,omitempty"`
+	SingBoxExePath    string      `json:"sing_box_exe_path,omitempty"`
+	DPIActive         bool        `json:"dpi_active,omitempty"`
+	WinwsExePath      string      `json:"winws_exe_path,omitempty"`
+	UpdatedAt         time.Time   `json:"updated_at"`
 }
 
 type JournalStore struct {

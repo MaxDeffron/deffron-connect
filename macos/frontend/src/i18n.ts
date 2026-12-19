@@ -41,11 +41,30 @@ function setLocale(next: Locale) {
 export const getLocale = () => locale;
 export const getTranslator = () => translate[locale];
 
-// Preserve unrecognized details from the core and the OS verbatim.
-export function localizeError(message: string) {
-  return Object.prototype.hasOwnProperty.call(messages, message)
-    ? translate[locale](message as MessageKey)
-    : message;
+// Translate known messages and wrappers, retaining server, OS and core details.
+export function localizeError(message: string): string {
+  if (locale === 'ru') return message;
+  if (Object.prototype.hasOwnProperty.call(messages, message)) return translate.en(message as MessageKey);
+  if (message.includes('\n')) return message.split('\n').map(localizeError).join('\n');
+
+  const http = message.match(/^сервер подписки вернул HTTP (\d+) \(профиль (.+)\)$/);
+  if (http) return translate.en('сервер подписки вернул HTTP {code} (профиль {profile})', { code: http[1], profile: http[2] });
+  const parse = message.match(/^не удалось распознать ни одного сервера \(последняя ошибка: (.+)\)$/);
+  if (parse) return translate.en('не удалось распознать ни одного сервера (последняя ошибка: {error})', { error: localizeError(parse[1]) });
+  const protocol = message.match(/^некорректный ([\w-]+) URI$/);
+  if (protocol) return translate.en('некорректный {protocol} URI', { protocol: protocol[1] });
+  const clash = message.match(/^Clash API вернул (\d+)$/);
+  if (clash) return translate.en('Clash API вернул {code}', { code: clash[1] });
+  const daemon = message.match(/^ошибка демона \((\d+)\)$/);
+  if (daemon) return translate.en('ошибка демона ({code})', { code: daemon[1] });
+  const stopped = message.match(/^(?:Завершён зависший процесс|Остановлен процесс ядра) sing-box \((\d+) шт\.\)$/);
+  if (stopped) return translate.en('Остановлено процессов sing-box: {count}', { count: stopped[1] });
+
+  const separator = message.indexOf(': ');
+  if (separator < 0) return message;
+  const prefix = message.slice(0, separator);
+  const translated = localizeError(prefix);
+  return translated === prefix ? message : translated + ': ' + localizeError(message.slice(separator + 2));
 }
 
 export function useI18n() {

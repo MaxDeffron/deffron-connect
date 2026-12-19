@@ -470,8 +470,22 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
   line-height: 1.55;
 }
 
+.switch input:disabled + .switch-track, .input:disabled { opacity: .5; cursor: default; }
+
+.network-warnings {
+  padding: 7px 16px;
+  font-size: 12px;
+  color: var(--warning-fg);
+  background: var(--warning-soft);
+  max-height: 20vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .notice-bar {
   display: flex;
+  gap: 8px;
+  overflow-wrap: anywhere;
   align-items: center;
   justify-content: space-between;
   padding: 7px 12px;
@@ -481,15 +495,6 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
   font-size: 12px;
 }
 
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.62);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 50;
-}
 .modal-dialog {
   width: min(800px, 92vw);
   max-height: 85vh;
@@ -534,6 +539,8 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
 }
 .tools-dialog:not([open]) { display: none; }
 .tools-dialog::backdrop { background: rgba(0, 0, 0, .62); }
+.tools-dialog:has(.app-picker) { width: min(860px, 94vw); }
+.app-picker { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
 .tools-dialog.compact { width: min(430px, 90vw); }
 .tools-dialog p { line-height: 1.55; margin: 0; }
 .tools-dialog .btn { flex-shrink: 0; }

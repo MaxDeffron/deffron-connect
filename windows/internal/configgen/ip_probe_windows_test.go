@@ -21,13 +21,12 @@ import (
 // Run the actual Windows process matcher and HTTP CONNECT routing on loopback.
 // Both exits are local test servers. No TUN, public DNS, or external connection.
 func TestDashboardProxyRoute(t *testing.T) {
-	core, err := filepath.Abs("../../bin/sing-box.exe")
-	if err != nil {
-		t.Fatal(err)
+	for _, dashboard := range []bool{true, false} {
+		t.Run(fmt.Sprintf("dashboard=%v", dashboard), func(t *testing.T) { checkDashboardProxyRoute(t, dashboard) })
 	}
-	if _, err := os.Stat(core); os.IsNotExist(err) {
-		t.Skip("requires the Windows sing-box binary")
-	}
+}
+
+func checkDashboardProxyRoute(t *testing.T, dashboard bool) {
 	type hit struct{ route, host string }
 	calls := make(chan hit, 8)
 	var exits []map[string]any
@@ -47,6 +46,7 @@ func TestDashboardProxyRoute(t *testing.T) {
 	socket.Close()
 	s := model.DefaultSettings()
 	s.Mode = model.ModeSystemProxy
+	s.PerApp.Mode = model.PerAppWhitelist
 	s.MixedPort = uint16(port)
 	cfg, err := BuildStruct(BuildInput{Settings: s, Nodes: sampleNodes()})
 	if err != nil {
@@ -70,40 +70,20 @@ func TestDashboardProxyRoute(t *testing.T) {
 	}
 	for i := range cfg.Route.Rules {
 		r := &cfg.Route.Rules[i]
-		if slices.Contains(r.ProcessName, "myvpn.exe") {
+		if dashboard && slices.Contains(r.ProcessName, "myvpn.exe") {
 			r.ProcessName = append(r.ProcessName, filepath.Base(exe))
 		}
 	}
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	var cmd *exec.Cmd
-	var logs bytes.Buffer
-	dir := t.TempDir()
-	if err := launchTestCore(ctx, func() error {
-		cmd = exec.CommandContext(ctx, core, "run", "-c", "stdin", "-D", dir)
-		cmd.Stdout = &logs
-		cmd.Stderr = &logs
-		cmd.Stdin = bytes.NewReader(data)
-		return cmd.Start()
-	}); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		cancel()
-		_ = cmd.Wait()
-		if t.Failed() {
-			t.Log(logs.String())
-		}
-	}()
+	runLoopbackCore(t, cfg)
 	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	want := TagDirect
+	if dashboard {
+		want = TagProxySelect
+	}
 	for _, c := range []hit{
-		{TagProxySelect, "ipwho.is:443"},
-		{TagProxySelect, "api.ipify.org:443"},
-		{TagProxySelect, "ident.me:443"},
+		{want, "ipwho.is:443"},
+		{want, "api.ipify.org:443"},
+		{want, "ident.me:443"},
 		{TagDirect, "other.ipwho.is:443"},
 		{TagDirect, "ipwho.is:8443"},
 	} {
@@ -134,4 +114,40 @@ func TestDashboardProxyRoute(t *testing.T) {
 			t.Fatalf("no local exit saw %s", c.host)
 		}
 	}
+}
+
+func runLoopbackCore(t *testing.T, cfg any) {
+	t.Helper()
+	core, err := filepath.Abs("../../bin/sing-box.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(core); os.IsNotExist(err) {
+		t.Skip("requires the Windows sing-box binary")
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	t.Cleanup(cancel)
+	var cmd *exec.Cmd
+	var logs bytes.Buffer
+	dir := t.TempDir()
+	if err := launchTestCore(ctx, func() error {
+		cmd = exec.CommandContext(ctx, core, "run", "-c", "stdin", "-D", dir)
+		cmd.Stdout = &logs
+		cmd.Stderr = &logs
+		cmd.Stdin = bytes.NewReader(data)
+		return cmd.Start()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = cmd.Wait()
+		if t.Failed() {
+			t.Log(logs.String())
+		}
+	})
 }

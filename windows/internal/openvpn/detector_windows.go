@@ -55,17 +55,22 @@ type mibIPForwardRow struct {
 // DetectLiveOpenVPN считывает адаптеры/маршруты/реестр Windows и выделяет состояние активного OpenVPN.
 func DetectLiveOpenVPN(settings model.AppSettings) *configgen.OpenVPNRuntimeState {
 	adapters := CollectRawAdapters()
-	nrptDomains, nrptDNS := readNRPTPolicies()
-	st := AnalyzeAdapters(adapters, nrptDomains, nrptDNS, settings)
+	st := analyzeAdapters(adapters, readNRPTPolicies(), settings)
 	st.GatewayIPs = DiscoverGatewayIPs(settings)
 	return st
 }
 
 // AnalyzeAdapters чистая детерминированная функция анализа (тестируется на моках без трогания живой сети).
 func AnalyzeAdapters(adapters []RawAdapterInfo, nrptDomains, nrptDNS []string, settings model.AppSettings) *configgen.OpenVPNRuntimeState {
+	policies := make(map[string][]string)
+	addPolicy(policies, nrptDomains, nrptDNS)
+	return analyzeAdapters(adapters, policies, settings)
+}
+
+func analyzeAdapters(adapters []RawAdapterInfo, policies map[string][]string, settings model.AppSettings) *configgen.OpenVPNRuntimeState {
 	ourTun := strings.ToLower(strings.TrimSpace(settings.TunName))
 	if ourTun == "" {
-		ourTun = "myvpn-tun"
+		ourTun = "deffron-tun"
 	}
 	explicitName := strings.ToLower(strings.TrimSpace(settings.OpenVPN.AdapterName))
 
@@ -76,7 +81,7 @@ func AnalyzeAdapters(adapters []RawAdapterInfo, nrptDomains, nrptDNS []string, s
 			continue
 		}
 		fnLower := strings.ToLower(a.FriendlyName)
-		if fnLower == ourTun || fnLower == "tun0" || fnLower == "hiddify" || hasPrefixInSubnet(a.IPv4Prefixes, "172.20.0.") || hasPrefixInSubnet(a.IPv4Prefixes, "172.19.0.") {
+		if fnLower == ourTun || fnLower == "myvpn-tun" || fnLower == "deffron-tun" || fnLower == "tun0" || fnLower == "hiddify" || hasPrefixInSubnet(a.IPv4Prefixes, "172.20.0.") || hasPrefixInSubnet(a.IPv4Prefixes, "172.19.0.") {
 			continue
 		}
 		if explicitName != "" {
@@ -110,26 +115,32 @@ func AnalyzeAdapters(adapters []RawAdapterInfo, nrptDomains, nrptDNS []string, s
 		}
 	}
 
-	dnsList := uniqueSortedStrings(append(slices.Clone(chosen.DNSServers), nrptDNS...))
-	for _, dnsIP := range dnsList {
-		if addr, err := netip.ParseAddr(dnsIP); err == nil && addr.Is4() {
-			cidrs = append(cidrs, addr.String()+"/32")
+	dnsList := orderedServers(chosen.DNSServers)
+	allServers := slices.Clone(dnsList)
+	suffixes := slices.Clone(chosen.DNSSuffixes)
+	for suffix, servers := range policies {
+		suffixes = append(suffixes, suffix)
+		allServers = append(allServers, servers...)
+	}
+	for _, dnsIP := range allServers {
+		if addr, err := netip.ParseAddr(dnsIP); err == nil && addr.Zone() == "" {
+			cidrs = append(cidrs, netip.PrefixFrom(addr, addr.BitLen()).String())
 		}
 	}
 
-	suffixes := normalizeDomainSuffixes(append(slices.Clone(chosen.DNSSuffixes), nrptDomains...))
 	return &configgen.OpenVPNRuntimeState{
-		AdapterUp:     true,
-		InterfaceName: chosen.FriendlyName,
-		RoutesCIDR:    uniqueSortedStrings(cidrs),
-		DNSServers:    dnsList,
-		DNSSuffixes:   suffixes,
+		AdapterUp:       true,
+		InterfaceName:   chosen.FriendlyName,
+		RoutesCIDR:      uniqueSortedStrings(cidrs),
+		DNSServers:      dnsList,
+		DNSSuffixes:     normalizeDomainSuffixes(suffixes),
+		DomainResolvers: policies,
 	}
 }
 
 func looksLikeOpenVPNAdapter(friendly, desc string) bool {
 	combined := strings.ToLower(friendly + " | " + desc)
-	keywords := []string{"openvpn", "ovpn-dco", "data channel offload", "tap-windows", "wintun"}
+	keywords := []string{"openvpn", "ovpn-dco", "data channel offload", "tap-windows"}
 	for _, kw := range keywords {
 		if strings.Contains(combined, kw) {
 			return true
@@ -273,6 +284,10 @@ func readInterfaceRegistryDNS(guid string) ([]string, []string) {
 
 	var servers, suffixes []string
 	for _, field := range []string{"NameServer", "DhcpNameServer"} {
+		// An explicit adapter override supersedes the cached DHCP servers.
+		if len(servers) != 0 {
+			break
+		}
 		if val, _, err := k.GetStringValue(field); err == nil && val != "" {
 			for _, part := range strings.FieldsFunc(val, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
 				if net.ParseIP(strings.TrimSpace(part)) != nil {
@@ -293,16 +308,23 @@ func readInterfaceRegistryDNS(guid string) ([]string, []string) {
 	return servers, suffixes
 }
 
-func readNRPTPolicies() ([]string, []string) {
+func addPolicy(policies map[string][]string, names, servers []string) {
+	for _, suffix := range normalizeDomainSuffixes(names) {
+		policies[suffix] = orderedServers(append(policies[suffix], servers...))
+	}
+}
+
+func readNRPTPolicies() map[string][]string {
 	base := `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`
 	k, err := registry.OpenKey(registry.LOCAL_MACHINE, base, registry.ENUMERATE_SUB_KEYS|registry.QUERY_VALUE)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
 	defer k.Close()
 
 	subs, _ := k.ReadSubKeyNames(-1)
-	var domains, servers []string
+	policies := make(map[string][]string)
+	slices.Sort(subs)
 	for _, sub := range subs {
 		if strings.HasPrefix(sub, "MyVPN-") {
 			continue
@@ -311,9 +333,13 @@ func readNRPTPolicies() ([]string, []string) {
 		if err != nil {
 			continue
 		}
-		if names, _, err := sk.GetStringsValue("Name"); err == nil {
-			domains = append(domains, names...)
+		names, _, err := sk.GetStringsValue("Name")
+		if err != nil {
+			if name, _, err := sk.GetStringValue("Name"); err == nil {
+				names = []string{name}
+			}
 		}
+		var servers []string
 		if srv, _, err := sk.GetStringValue("GenericDNSServers"); err == nil && srv != "" {
 			for _, part := range strings.FieldsFunc(srv, func(r rune) bool { return r == ';' || r == ',' || r == ' ' }) {
 				if net.ParseIP(strings.TrimSpace(part)) != nil {
@@ -322,15 +348,16 @@ func readNRPTPolicies() ([]string, []string) {
 			}
 		}
 		sk.Close()
+		addPolicy(policies, names, servers)
 	}
-	return domains, servers
+	return policies
 }
 
 func normalizeDomainSuffixes(raw []string) []string {
 	var clean []string
 	for _, s := range raw {
 		s = strings.ToLower(strings.TrimSpace(s))
-		s = strings.TrimPrefix(s, "*.")
+		s = strings.TrimSuffix(strings.TrimPrefix(s, "*."), ".")
 		if s == "" || s == "." || s == "localdomain" {
 			continue
 		}

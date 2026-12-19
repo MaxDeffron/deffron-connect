@@ -37,6 +37,9 @@ func main() {
 			{"youtube", "", true, true, true},
 			{"direct-ru", "", false, true, false},
 			{"global", "", false, false, false},
+			{"whitelist", "", true, true, true},
+			{"custom", "", true, true, false},
+			{"openvpn", "", false, false, false},
 		}
 	}
 	for _, test := range cases {
@@ -85,6 +88,29 @@ func (test scenario) export(dir string) error {
 		settings.PerApp.Targets = []model.AppTargetRule{}
 	}
 
+	var ovpn *configgen.OpenVPNRuntimeState
+	switch test.name {
+	case "whitelist":
+		settings.PerApp.Mode = model.PerAppWhitelist
+		settings.PerApp.Targets = []model.AppTargetRule{
+			{ID: "browser", Enabled: true, Kind: "exe", Value: "chrome.exe"},
+			{ID: "chat", Enabled: true, Kind: "exe", Value: "Discord.exe"},
+		}
+		settings.DPI.UseRemoteDNS = true
+	case "custom":
+		settings.CustomRules = []model.CustomRule{
+			{Enabled: true, Match: "domain", Value: "gateway.discord.gg", Outbound: "proxy"},
+			{Enabled: true, Match: "domain", Value: "discord.com", Outbound: "direct"},
+			{Enabled: true, Match: "domain", Value: "discord.com", Outbound: "block"},
+		}
+	case "openvpn":
+		settings.OpenVPN.Enabled = true
+		settings.DomainStrategy = model.StrategyAsIs
+		ovpn = &configgen.OpenVPNRuntimeState{
+			AdapterUp: true, InterfaceName: "Demo OpenVPN", GatewayIPs: []string{"192.0.2.40/32"},
+			DNSServers: []string{"192.0.2.53", "192.0.2.54"}, DNSSuffixes: []string{"corp.test"},
+		}
+	}
 	nodes := []model.Node{
 		{
 			ID: "n1", Tag: "nl-vless", Name: "Netherlands Reality", Protocol: model.ProtoVLESS,
@@ -98,6 +124,7 @@ func (test scenario) export(dir string) error {
 		Nodes:           nodes,
 		SelectedNodeTag: "nl-vless",
 		CacheFilePath:   filepath.Join(dir, "cache.db"),
+		OpenVPNState:    ovpn,
 	})
 	if err != nil {
 		return fmt.Errorf("BuildJSON: %w", err)

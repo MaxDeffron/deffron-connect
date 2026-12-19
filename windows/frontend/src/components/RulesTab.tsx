@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { localizeGroup } from '../locales/routing';
 import { useI18n } from '../i18n';
-import { api } from '../api/client';
+import { api, type SettingsPatch } from '../api/client';
 import { AppSettings, CustomRule, RuleCatalogGroup, RuleCatalogItem, RuntimeStatus } from '../types/api';
 import { IconChevronDown, IconPlus, IconRefresh, IconSearch, IconSliders, IconTrash } from './Icons';
 
@@ -20,17 +20,16 @@ const ROUTE_BADGE: Record<RuleCatalogGroup['effective_route'], string> = {
   direct_dpi: 'badge badge-success', direct: 'badge badge-warning', vpn: 'badge badge-info', block: 'badge badge-danger', inactive: 'badge',
 };
 
-function applyGroupToggle(settings: AppSettings, key: string, v: boolean): AppSettings | null {
-  if (key === 'dpi.enable_discord') return { ...settings, dpi: { ...settings.dpi, enable_discord: v } };
-  if (key === 'dpi.enable_youtube') return { ...settings, dpi: { ...settings.dpi, enable_youtube: v } };
-  if (key === 'dpi.enable_web') return { ...settings, dpi: { ...settings.dpi, enable_web: v } };
+function applyGroupToggle(settings: AppSettings, key: string, v: boolean): SettingsPatch | null {
+  if (key === 'dpi.enable_discord') return { dpi: { enable_discord: v } };
+  if (key === 'dpi.enable_youtube') return { dpi: { enable_youtube: v } };
+  if (key === 'dpi.enable_web') return { dpi: { enable_web: v } };
   if (key === 'dpi.enable_games') {
-    const gf = v && settings.dpi.game_filter === 'off' ? 'all' : settings.dpi.game_filter;
-    return { ...settings, dpi: { ...settings.dpi, enable_games: v, game_filter: gf } };
+    return { dpi: { enable_games: v, ...(v && settings.dpi.game_filter === 'off' ? { game_filter: 'all' } : {}) } };
   }
-  if (key === 'direct_ru') return { ...settings, direct_ru: v };
+  if (key === 'direct_ru') return { direct_ru: v };
   if (key === 'block_foreign_ru_mirrors') {
-    return { ...settings, block_foreign_ru_mirrors: v, ...(v && !settings.direct_ru ? { direct_ru: true } : {}) };
+    return { block_foreign_ru_mirrors: v, ...(v && !settings.direct_ru ? { direct_ru: true } : {}) };
   }
   return null;
 }
@@ -49,7 +48,7 @@ export const RulesTab: React.FC<RulesTabProps> = ({
     { id: 'direct', label: t('Напрямую') }, { id: 'vpn', label: t('Через VPN') }, { id: 'block', label: t('Блокировка') },
   ];
   const PER_APP_LABEL: Record<string, string> = {
-    global: t('Весь ПК через VPN'), whitelist: t('Только выбранные в VPN'), blacklist: t('Выбранные мимо VPN'),
+    global: t('Без списка приложений'), whitelist: t('Только выбранные в VPN'), blacklist: t('Выбранные мимо VPN'),
   };
   const MATCH_LABEL: Record<CustomRule['match'], string> = { domain_suffix: t('Суффикс'), domain: t('Домен'), ip_cidr: 'IP/CIDR' };
   const OUTBOUND_META: Record<CustomRule['outbound'], { label: string; cls: string }> = {
@@ -145,7 +144,7 @@ export const RulesTab: React.FC<RulesTabProps> = ({
   const saveCustomRules = async (key: string, nextRules: CustomRule[], msg: string): Promise<boolean> => {
     setBusyKey(key);
     try {
-      await api.saveSettings({ ...settings, custom_rules: nextRules });
+      await api.saveSettings({ custom_rules: nextRules });
       await onRefreshAll();
       onNotify(msg);
       return true;
@@ -167,7 +166,7 @@ export const RulesTab: React.FC<RulesTabProps> = ({
     }
   };
 
-  const perAppCount = (settings.per_app?.targets || []).length;
+  const perAppCount = (settings.per_app?.targets || []).filter(target => target.enabled).length;
   const customRules = settings.custom_rules || [];
 
   return (
@@ -200,7 +199,7 @@ export const RulesTab: React.FC<RulesTabProps> = ({
             <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
               <span className="badge">
                 <IconSliders size={11} />
-                <span>{t('Приложения')}: {PER_APP_LABEL[settings.per_app?.mode || 'global'] || settings.per_app?.mode} ({perAppCount})</span>
+                <span>{t('Приложения')}: {PER_APP_LABEL[settings.per_app?.mode || 'global'] || settings.per_app?.mode}{settings.per_app.mode !== 'global' && ` (${perAppCount})`}</span>
               </span>
               {settings.openvpn?.enabled && (
                 <span className={status.openvpn?.adapter_up ? 'badge badge-success' : 'badge badge-warning'}>
@@ -212,6 +211,7 @@ export const RulesTab: React.FC<RulesTabProps> = ({
             {onGoApps && <button type="button" className="btn btn-sm" onClick={onGoApps}>{t('Настроить приложения')}</button>}
           </div>
 
+          <div className="text-muted">{t('Сначала действуют ваши блокировки, затем остальные пользовательские правила, правила приложений и исключения DPI.')}</div>
           <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
             <select className="select" style={{ width: 154, flexShrink: 0 }} value={crMatch} onChange={(e) => setCrMatch(e.target.value as CustomRule['match'])}>
               <option value="domain_suffix">{t('Суффикс домена')}</option>

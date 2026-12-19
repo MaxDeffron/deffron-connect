@@ -121,6 +121,8 @@ type RuntimeStatus struct {
 	Mode              TunnelMode      `json:"mode"`
 	StartedAt         *time.Time      `json:"started_at,omitempty"`
 	LastError         string          `json:"last_error,omitempty"`
+	CoreWarning       string          `json:"core_warning,omitempty"`
+	ProxyWarning      string          `json:"proxy_warning,omitempty"`
 	Traffic           TrafficSample   `json:"traffic"`
 	Service           ServiceStatus   `json:"service"`
 	OpenVPN           OpenVPNLiveInfo `json:"openvpn"`

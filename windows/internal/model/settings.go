@@ -135,7 +135,7 @@ func DefaultSettings() AppSettings {
 		MixedPort:             20808,
 		ClashAPIPort:          29090,
 		ClashAPISecret:        "",
-		TunName:               "myvpn-tun",
+		TunName:               "deffron-tun",
 		MTU:                   9000,
 		StrictRoute:           true,
 		RemoteDNS:             "8.8.8.8",

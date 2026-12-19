@@ -38,6 +38,10 @@ export interface ConfigCheck {
   dns: number;
 }
 
+export type SettingsPatch = Partial<Omit<AppSettings, 'openvpn'>> & {
+  openvpn?: Partial<AppSettings['openvpn']>;
+};
+
 export const api = {
   getStatus: () => reqJSON<RuntimeStatus>('/api/status'),
 
@@ -85,7 +89,7 @@ export const api = {
   disconnect: () => reqJSON<RuntimeStatus>('/api/disconnect', { method: 'POST' }),
 
   getSettings: () => reqJSON<AppSettings>('/api/settings'),
-  saveSettings: (settings: AppSettings) =>
+  saveSettings: (settings: SettingsPatch) =>
     enqueueSettingsOp(() =>
       reqJSON<AppSettings>('/api/settings', {
         method: 'POST',
@@ -112,7 +116,7 @@ export const api = {
       body: JSON.stringify({ dry_run: dryRun }),
     }),
 
-  getDebugBundle: () => reqJSON<{ bundle: string }>('/api/debug-bundle'),
+  getDebugBundle: () => reqJSON<{ bundle: string }>(`/api/debug-bundle?lang=${getLocale()}`),
   checkConfig: () => reqJSON<ConfigCheck>('/api/check-config', { method: 'POST' }),
 
   scanSystemApps: () => reqJSON<{ apps: DiscoveredApp[] }>('/api/perapp/scan'),

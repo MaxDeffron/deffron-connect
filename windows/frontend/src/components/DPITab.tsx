@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { targetLabel } from '../locales/routing';
 import { localizeError, useI18n } from '../i18n';
 import { api } from '../api/client';
@@ -18,28 +18,27 @@ interface Props {
   settings: AppSettings;
   onRefreshAll: () => Promise<void>;
   onNotify: (msg: string) => void;
+  onGoApps: () => void;
   onGoRules?: (filter?: 'all' | 'dpi' | 'direct' | 'vpn' | 'block') => void;
 }
 
-export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNotify, onGoRules }) => {
+export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNotify, onGoApps, onGoRules }) => {
   const { t } = useI18n();
   const [presets, setPresets] = useState<DPIPresetInfo[]>([]);
   const [busy, setBusy] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [domainsText, setDomainsText] = useState((settings.dpi.custom_domains || []).join(', '));
+  const [domainsDraft, setDomainsDraft] = useState<string>();
+  const [savingApps, setSavingApps] = useState(false);
+  const domainsText = domainsDraft ?? (settings.dpi.custom_domains || []).join(', ');
   const [icons, setIcons] = useState<Record<string, string>>({});
-
-  const latestSettingsRef = useRef(settings);
-  useEffect(() => {
-    latestSettingsRef.current = settings;
-  }, [settings]);
 
   const dpiCfg = settings.dpi;
   const dpiLive = status.dpi;
   const isRunning = dpiLive.running;
   const isVPNConnected = status.state === 'connected';
   const perApp = settings.per_app;
-  const bypassTargets = perApp.mode === 'blacklist' ? perApp.targets || [] : [];
+  const canEditExclusions = perApp.mode === 'blacklist';
+  const bypassTargets = canEditExclusions ? perApp.targets || [] : [];
 
   const enDiscord = dpiCfg.enable_discord !== false;
   const enGames = dpiCfg.enable_games !== false && dpiCfg.game_filter !== 'off';
@@ -57,10 +56,6 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
   }, []);
 
   useEffect(() => {
-    setDomainsText((settings.dpi.custom_domains || []).join(', '));
-  }, [settings.dpi.custom_domains]);
-
-  useEffect(() => {
     const paths = bypassTargets.map((t) => t.value).filter((v) => v.includes('\\') || v.includes('/'));
     if (paths.length === 0) return;
     api
@@ -71,15 +66,11 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
 
   const patchDPI = async (patch: Partial<DPISettings>, msg?: string) => {
     try {
-      const cur = latestSettingsRef.current;
-      const nextDPI: DPISettings = { ...cur.dpi, ...patch };
-      const nextSettings: AppSettings = { ...cur, dpi: nextDPI };
-      latestSettingsRef.current = nextSettings;
-      await api.saveSettings(nextSettings);
+      await api.saveSettings({ dpi: patch });
       await onRefreshAll();
+      if (patch.custom_domains) setDomainsDraft(current => current === domainsDraft ? undefined : current);
       if (msg) onNotify(msg);
     } catch (e: any) {
-      latestSettingsRef.current = settings;
       onNotify(t('Ошибка настройки DPI: {error}', { error: e.message }));
     }
   };
@@ -97,7 +88,7 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
     try {
       if (isRunning) {
         await api.stopDPI();
-        onNotify(t('Обход DPI остановлен, драйвер WinDivert выгружен'));
+        onNotify(t('Обход DPI остановлен'));
       } else {
         await api.startDPI();
         onNotify(
@@ -122,13 +113,23 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
     patchDPI({ custom_domains: parsed }, t('Дополнительные домены DPI сохранены'));
   };
 
-  const handleAddDirectAppForDPI = async (app: DiscoveredApp) => {
-    const cur = latestSettingsRef.current;
-    const curPerApp = cur.per_app;
-    const curTargets = curPerApp.mode === 'blacklist' ? curPerApp.targets || [] : [];
-    if (curTargets.some((t) => t.value.toLowerCase() === app.value.toLowerCase())) {
-      return;
+  const saveExclusions = async (targets: AppTargetRule[], message?: string) => {
+    // Changing split-tunneling mode is an explicit action on the Apps tab.
+    if (!canEditExclusions || savingApps) return;
+    setSavingApps(true);
+    try {
+      await api.saveSettings({ per_app: { ...perApp, targets } });
+      await onRefreshAll();
+      if (message) onNotify(message);
+    } catch (e: any) {
+      onNotify(t('Ошибка сохранения: {error}', { error: e.message }));
+    } finally {
+      setSavingApps(false);
     }
+  };
+
+  const handleAddDirectAppForDPI = (app: DiscoveredApp) => {
+    if (existingSet.has(app.value.toLowerCase())) return;
     const rule: AppTargetRule = {
       id: Math.random().toString(36).slice(2, 10),
       enabled: true,
@@ -139,40 +140,7 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
     if (app.icon_data_url) {
       setIcons((prev) => ({ ...prev, [app.value]: app.icon_data_url! }));
     }
-    try {
-      const nextSettings: AppSettings = {
-        ...cur,
-        per_app: {
-          ...curPerApp,
-          mode: 'blacklist',
-          targets: [...curTargets, rule],
-        },
-      };
-      latestSettingsRef.current = nextSettings;
-      await api.saveSettings(nextSettings);
-      await onRefreshAll();
-      onNotify(t('«{name}» добавлено в исключения VPN', { name: app.name }));
-    } catch (e: any) {
-      latestSettingsRef.current = settings;
-      onNotify(t('Ошибка сохранения: {error}', { error: e.message }));
-    }
-  };
-
-  const handleRemoveBypassApp = async (id: string) => {
-    try {
-      const cur = latestSettingsRef.current;
-      const next = (cur.per_app.targets || []).filter((t) => t.id !== id);
-      const nextSettings: AppSettings = {
-        ...cur,
-        per_app: { ...cur.per_app, targets: next },
-      };
-      latestSettingsRef.current = nextSettings;
-      await api.saveSettings(nextSettings);
-      await onRefreshAll();
-    } catch (e: any) {
-      latestSettingsRef.current = settings;
-      onNotify(t('Ошибка удаления: {error}', { error: e.message }));
-    }
+    saveExclusions([...bypassTargets, rule], t('«{name}» добавлено в исключения VPN', { name: app.name }));
   };
 
   const existingSet = new Set(bypassTargets.map((t) => t.value.toLowerCase()));
@@ -187,19 +155,17 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
               <span style={{ fontSize: 15, fontWeight: 600 }}>
                 {isRunning ? t('Обход DPI активен') : t('Обход DPI отключён')}
               </span>
-              <span className={isRunning ? 'badge badge-success' : 'badge'}>
-                {isRunning
-                  ? isVPNConnected
-                    ? t('Физический адаптер · отдельно от TUN')
-                    : t('Автономно без VPN')
-                  : t('WinDivert выгружен')}
-              </span>
+              {isRunning && (
+                <span className="badge badge-success">
+                  {isVPNConnected ? t('Физический адаптер') : t('Автономно без VPN')}
+                </span>
+              )}
               {isRunning && dpiLive.physical_if_idx ? (
                 <span className="badge badge-info">{t('Адаптер №{id}', { id: dpiLive.physical_if_idx })}</span>
               ) : null}
             </div>
             <div className="text-sub">
-              {t('Выберите категории для обхода DPI. Для остальных действуют обычные правила маршрутизации.')}
+              {t('Сначала действуют ваши блокировки, затем остальные пользовательские правила, правила приложений и исключения DPI.')}
             </div>
           </div>
 
@@ -442,7 +408,7 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
             className="input mono"
             placeholder={t('Через запятую, например example.com, example.org')}
             value={domainsText}
-            onChange={(e) => setDomainsText(e.target.value)}
+            onChange={(e) => setDomainsDraft(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') handleSaveDomains();
             }}
@@ -458,30 +424,34 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
           <div style={{ minWidth: 0 }}>
             <div className="row" style={{ flexWrap: 'wrap' }}>
               <span className="panel-title">
-                {t('Приложения с прямым DPI ({count})', { count: bypassTargets.length })}
+                {t('Активные исключения VPN ({count})', { count: bypassTargets.filter(target => target.enabled).length })}
               </span>
-              {perApp.mode === 'whitelist' && (
+              {!canEditExclusions && (
                 <span className="badge badge-warning">
-                  {t('В VPN только выбранные приложения')}
+                  {perApp.mode === 'whitelist' ? t('В VPN только выбранные приложения') : t('Список приложений не действует')}
                 </span>
               )}
             </div>
             <div className="text-sub" style={{ marginTop: 2 }}>
-              {t('Добавленные приложения и папки обходят VPN. При включённом DPI к ним применяются выбранные правила.')}
+              {canEditExclusions
+                ? t('Изменения сохраняются в текущем списке приложений. Отключённые записи не действуют.')
+                : t('Чтобы добавить исключение, откройте «Приложения» и выберите «Выбранные мимо VPN».')}
             </div>
           </div>
 
-          <button className="btn btn-primary" style={{ flexShrink: 0 }} onClick={() => setPickerOpen(true)}>
-            <IconPlus size={13} />
-            <span>{t('Добавить приложение')}</span>
-          </button>
+          {canEditExclusions ? (
+            <button className="btn btn-primary" style={{ flexShrink: 0 }} onClick={() => setPickerOpen(true)}>
+              <IconPlus size={13} />
+              <span>{t('Добавить приложение')}</span>
+            </button>
+          ) : (
+            <button className="btn" style={{ flexShrink: 0 }} onClick={onGoApps}>{t('Настроить приложения')}</button>
+          )}
         </div>
 
-        {bypassTargets.length === 0 ? (
+        {canEditExclusions && (bypassTargets.length === 0 ? (
           <div style={{ padding: '26px 0', textAlign: 'center' }} className="text-sub">
-            {perApp.mode === 'whitelist'
-              ? t('Другие приложения уже обходят VPN. Добавление сюда заменит текущий список исключениями.')
-              : t('Список пуст. Добавьте приложение, чтобы оно подключалось напрямую.')}
+            {t('Список пуст. Добавьте приложение, чтобы оно подключалось напрямую.')}
           </div>
         ) : (
           <div className="table-container">
@@ -509,6 +479,7 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
                         <span style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                           {targetLabel(target, t)}
                         </span>
+                        {!target.enabled && <span className="badge badge-warning">{t('Выкл.')}</span>}
                       </div>
                     </td>
                     <td>
@@ -523,7 +494,8 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
                       <button
                         className="btn btn-sm btn-ghost"
                         title={t('Убрать из списка')}
-                        onClick={() => handleRemoveBypassApp(target.id)}
+                        disabled={savingApps}
+                        onClick={() => saveExclusions(bypassTargets.filter(item => item.id !== target.id))}
                       >
                         <IconTrash size={12} />
                       </button>
@@ -533,11 +505,12 @@ export const DPITab: React.FC<Props> = ({ status, settings, onRefreshAll, onNoti
               </tbody>
             </table>
           </div>
-        )}
+        ))}
       </div>
 
-      {pickerOpen && (
+      {pickerOpen && canEditExclusions && (
         <AppPickerModal
+          saving={savingApps}
           existingValues={existingSet}
           onAdd={handleAddDirectAppForDPI}
           onClose={() => setPickerOpen(false)}

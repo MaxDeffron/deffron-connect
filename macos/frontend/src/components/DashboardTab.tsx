@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { localizeError, useI18n } from '../i18n';
-import { api, formatBytes, formatSpeed, maskAddress } from '../api/client';
+import { api, formatBytes, formatSpeed, maskAddress, type SettingsPatch } from '../api/client';
 import { BrandStatusEmblem } from '../brand/BrandVisuals';
 import { AppSettings, ExternalIPInfo, Profile, RuntimeStatus, TunnelMode } from '../types/api';
 import { IconListFilter, IconEye, IconEyeOff, IconGlobe, IconPlus, IconPower, IconRefresh } from './Icons';
@@ -70,7 +70,7 @@ function ExternalIPControl({ via }: { via: 'vpn' | 'direct' | null }) {
         <IconGlobe size={13} />
         {!via ? t('Проверка IP недоступна') : check === 'idle' ? t('Проверить IP сети') : (
           <>
-            <span>{via === 'vpn' ? t('IP VPN') : t('IP сети')}</span>
+            <span>{via === 'vpn' ? t('Выходной IP VPN') : t('IP сети')}</span>
             {info ? (
               <span className="mono" style={{ overflowWrap: 'anywhere' }}>
                 {maskAddress(info.ip, revealed)}{info.country ? ` · ${info.country}` : ''}
@@ -118,7 +118,8 @@ export const DashboardTab: React.FC<Props> = ({
   const isConnected = status.state === 'connected';
   const appCount = (settings.per_app.targets || []).filter((target) => target.enabled).length;
   const isTransition = status.state === 'connecting' || status.state === 'stopping';
-  const ipVia = busy || settings.dry_run_mode ? null
+  const warning = Boolean(status.core_warning || status.proxy_warning);
+  const ipVia = busy || settings.dry_run_mode || status.core_warning ? null
     : isConnected ? 'vpn' : status.state === 'disconnected' ? 'direct' : null;
   // Remount on route changes so even the first render cannot show the previous address.
   const ipKey = JSON.stringify([
@@ -126,26 +127,37 @@ export const DashboardTab: React.FC<Props> = ({
     status.selected_node_tag, status.current_resolved || status.selected_node_tag,
   ]);
 
-  const handleSelectNode = async (profileId: string, nodeTag: string, connectNow = false) => {
+  const selectNode = async (profileId: string, nodeTag: string) => {
+    if (profileId === status.active_profile_id && nodeTag === status.selected_node_tag) return true;
     setPendingChanges(n => n + 1);
     try {
-      if (connectNow && !isConnected) {
-        await api.selectNode(profileId, nodeTag);
-        await api.connect();
-        await onRefreshAll();
-        onNotify(t('Подключено к «{node}»', { node: nodeTag === 'auto' ? t('Автовыбор') : nodeTag }));
-        return;
-      }
       await api.selectNode(profileId, nodeTag);
       await onRefreshAll();
       if (isConnected) {
         onNotify(t('Переключено на «{node}»', { node: nodeTag === 'auto' ? t('Автовыбор') : nodeTag }));
       }
+      return true;
     } catch (e: any) {
       onNotify(t('Ошибка переключения: {error}', { error: e.message }));
+      return false;
     } finally {
       setPendingChanges(n => n - 1);
     }
+  };
+
+  // A double-click emits two clicks. Reuse the first request even if it has already finished.
+  const lastSelection = useRef<{ profile: string; tag: string; done: Promise<boolean> }>();
+  const handleNodeClick = async (tag: string, clicks: number) => {
+    if (!activeProfile || isTransition || status.core_warning) return;
+    if (clicks <= 1) {
+      lastSelection.current = busy ? undefined : {
+        profile: activeProfile.id, tag, done: selectNode(activeProfile.id, tag),
+      };
+      return;
+    }
+    const selection = lastSelection.current;
+    if (clicks !== 2 || isConnected || selection?.profile !== activeProfile.id || selection.tag !== tag) return;
+    if (await selection.done && lastSelection.current === selection) await handleToggleVPN();
   };
 
   const handlePingOne = async (e: React.MouseEvent, nodeTag: string) => {
@@ -167,14 +179,13 @@ export const DashboardTab: React.FC<Props> = ({
     try {
       if (isConnected) {
         await api.disconnect();
-        onNotify(t('Туннель отключён, настройки сети восстановлены'));
+        onNotify(settings.mode === 'system_proxy' ? t('Системный прокси отключён') : t('Туннель отключён, настройки сети восстановлены'));
       } else {
-        await api.connect();
-        onNotify(
-          settings.dry_run_mode
-            ? t('Проверка конфигурации sing-box пройдена')
-            : t('Туннель запущен')
-        );
+        const connected = await api.connect();
+        if (settings.dry_run_mode) onNotify(t('Проверка конфигурации sing-box пройдена'));
+        else if (connected.state === 'connected' && !connected.core_warning && !connected.proxy_warning) {
+          onNotify(settings.mode === 'system_proxy' ? t('Системный прокси включён') : t('Туннель запущен'));
+        }
       }
       await onRefreshAll();
     } catch (e: any) {
@@ -184,10 +195,10 @@ export const DashboardTab: React.FC<Props> = ({
     }
   };
 
-  const handleQuickSetting = async (patch: Partial<AppSettings>) => {
+  const handleQuickSetting = async (patch: SettingsPatch) => {
     setPendingChanges(n => n + 1);
     try {
-      await api.saveSettings({ ...settings, ...patch });
+      await api.saveSettings(patch);
       await onRefreshAll();
     } catch (e: any) {
       onNotify(t('Не удалось сохранить настройки: {error}', { error: e.message }));
@@ -234,15 +245,17 @@ export const DashboardTab: React.FC<Props> = ({
 
   return (
     <>
-      <div className="panel tunnel-panel" data-state={status.state}>
+      <div className="panel tunnel-panel" data-state={warning ? 'warning' : status.state}>
         <div className="between tunnel-overview">
           <div className="row" style={{ gap: 12, alignItems: 'center' }}>
-            <BrandStatusEmblem theme={theme} state={status.state} />
+            <BrandStatusEmblem theme={theme} state={warning ? 'disconnected' : status.state} />
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
               <div className="row tunnel-summary">
                 <span
                   className={
-                    isConnected
+                    warning
+                      ? 'status-dot pending'
+                      : isConnected
                       ? 'status-dot online'
                       : isTransition
                       ? 'status-dot pending'
@@ -252,14 +265,20 @@ export const DashboardTab: React.FC<Props> = ({
                   }
                 />
                 <span style={{ fontSize: 15, fontWeight: 600 }}>
-                  {isConnected
+                  {status.core_warning
+                    ? t('Состояние VPN неизвестно')
+                    : isConnected && status.proxy_warning
+                    ? t('Системный прокси недоступен')
+                    : isConnected && settings.mode === 'system_proxy'
+                    ? t('Системный прокси включён')
+                    : isConnected
                     ? t('Соединение установлено')
                     : status.state === 'connecting'
                     ? t('Подключение…')
                     : status.state === 'stopping'
                     ? t('Отключение…')
                     : status.state === 'error'
-                    ? t('Ошибка запуска ядра')
+                    ? t('Ошибка подключения')
                     : t('Туннель отключён')}
                 </span>
                 <span className="badge server-tag" title={status.current_resolved || status.selected_node_tag}>
@@ -273,7 +292,7 @@ export const DashboardTab: React.FC<Props> = ({
                   >
                     <span>
                       {settings.per_app.mode === 'global'
-                        ? t('Приложения: весь Mac')
+                        ? t('Приложения: без списка')
                         : settings.per_app.mode === 'whitelist'
                         ? t('Через VPN ({count})', { count: appCount })
                         : t('Мимо VPN ({count})', { count: appCount })}
@@ -345,7 +364,7 @@ export const DashboardTab: React.FC<Props> = ({
               value={settings.mode}
               onChange={(e) => handleQuickSetting({ mode: e.target.value as TunnelMode })}
             >
-              <option value="tun">{t('TUN (весь Mac)')}</option>
+              <option value="tun">TUN</option>
               <option value="system_proxy">{t('Системный прокси')}</option>
               <option value="tun_and_proxy">{t('TUN + прокси')}</option>
             </select>
@@ -385,7 +404,7 @@ export const DashboardTab: React.FC<Props> = ({
                 checked={settings.openvpn.enabled}
                 onChange={(e) =>
                   handleQuickSetting({
-                    openvpn: { ...settings.openvpn, enabled: e.target.checked },
+                    openvpn: { enabled: e.target.checked },
                   })
                 }
               />
@@ -404,7 +423,8 @@ export const DashboardTab: React.FC<Props> = ({
                 className="select"
                 style={{ width: 210 }}
                 value={activeProfile?.id || ''}
-                onChange={(e) => handleSelectNode(e.target.value, 'auto')}
+                disabled={busy || isTransition || !!status.core_warning}
+                onChange={(e) => selectNode(e.target.value, 'auto')}
               >
                 {profiles.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -461,8 +481,7 @@ export const DashboardTab: React.FC<Props> = ({
                   className={status.selected_node_tag === 'auto' ? 'row-selected' : ''}
                   style={{ cursor: 'pointer' }}
                   title={t('Нажмите, чтобы выбрать узел. Двойное нажатие подключает к нему.')}
-                  onClick={() => handleSelectNode(activeProfile.id, 'auto')}
-                  onDoubleClick={() => handleSelectNode(activeProfile.id, 'auto', true)}
+                  onClick={(e) => handleNodeClick('auto', e.detail)}
                 >
                   <td>
                     <span className={status.selected_node_tag === 'auto' ? 'status-dot online' : 'status-dot'} />
@@ -495,8 +514,7 @@ export const DashboardTab: React.FC<Props> = ({
                       className={selected ? 'row-selected' : ''}
                       style={{ cursor: 'pointer' }}
                       title={t('Нажмите, чтобы выбрать узел или переключиться на него. Двойное нажатие подключает к узлу.')}
-                      onClick={() => handleSelectNode(activeProfile.id, node.tag)}
-                      onDoubleClick={() => handleSelectNode(activeProfile.id, node.tag, true)}
+                      onClick={(e) => handleNodeClick(node.tag, e.detail)}
                     >
                       <td>
                         <span className={selected ? 'status-dot online' : 'status-dot'} />
@@ -508,10 +526,10 @@ export const DashboardTab: React.FC<Props> = ({
                             <button
                               className="btn btn-sm btn-primary"
                               style={{ height: 22, padding: '0 8px', fontSize: 11 }}
-                              disabled={busy}
+                              disabled={busy || isTransition || !!status.core_warning}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                handleSelectNode(activeProfile.id, node.tag, true);
+                                if (e.detail <= 1) handleToggleVPN();
                               }}
                             >
                               {t('Старт')}

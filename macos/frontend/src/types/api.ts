@@ -183,6 +183,8 @@ export interface RuntimeStatus {
   openvpn: OpenVPNLiveInfo;
   sing_box_version: string;
   self_heal_triggered?: string;
+  core_warning?: string;
+  proxy_warning?: string;
 }
 
 export interface LiveConnection {

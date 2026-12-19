@@ -10,6 +10,7 @@ import (
 func TestAnalyzeAdaptersIgnoresOwnTunAndFiltersDef1Routes(t *testing.T) {
 	settings := model.DefaultSettings()
 	settings.OpenVPN.Enabled = true
+	settings.OpenVPN.AdapterName = "office"
 
 	mockAdapters := []RawAdapterInfo{
 		{
@@ -62,5 +63,23 @@ func TestAnalyzeAdaptersIgnoresOwnTunAndFiltersDef1Routes(t *testing.T) {
 		if !slices.Contains(st.DNSSuffixes, wantSfx) {
 			t.Errorf("ожидался корпоративный суффикс %s в %v", wantSfx, st.DNSSuffixes)
 		}
+	}
+}
+
+func TestGenericWintunNeedsExplicitSelection(t *testing.T) {
+	s := model.DefaultSettings()
+	s.OpenVPN.Enabled = true
+	adapters := []RawAdapterInfo{{FriendlyName: "Other", Description: "Wintun Userspace Tunnel", OperUp: true, IPv4Prefixes: []string{"10.0.2.2/24"}}}
+	if AnalyzeAdapters(adapters, nil, nil, s).AdapterUp {
+		t.Fatal("generic Wintun chosen as OpenVPN")
+	}
+	adapters = append(adapters, RawAdapterInfo{FriendlyName: "office", Description: "OpenVPN Data Channel Offload", OperUp: true, IPv4Prefixes: []string{"10.2.0.2/24"}, DNSServers: []string{"10.2.0.9", "10.2.0.1"}})
+	st := AnalyzeAdapters(adapters, nil, []string{"10.2.0.9"}, s)
+	if st.InterfaceName != "office" || !slices.Equal(st.DNSServers, []string{"10.2.0.9", "10.2.0.1"}) {
+		t.Fatal(st)
+	}
+	s.OpenVPN.AdapterName = "Other"
+	if AnalyzeAdapters(adapters, nil, nil, s).InterfaceName != "Other" {
+		t.Fatal("explicit override ignored")
 	}
 }

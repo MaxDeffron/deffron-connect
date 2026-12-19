@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useState } from 'react';
 import { useI18n } from '../i18n';
-import { api } from '../api/client';
+import { api, type SettingsPatch } from '../api/client';
 import { AppSettings, DomainStrategy, RuntimeStatus } from '../types/api';
 import { IconListFilter } from './Icons';
 
@@ -12,66 +12,65 @@ interface Props {
   onGoRules: () => void;
 }
 
+type Draft = Omit<SettingsPatch, 'mixed_port' | 'mtu'> & {
+  mixed_port?: string;
+  mtu?: string;
+  domains?: string;
+  cidrs?: string;
+};
+
 export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, onNotify, onGoRules }) => {
   const { t } = useI18n();
-  const [form, setForm] = useState<AppSettings>(settings);
-  const [ovpnDomainsText, setOvpnDomainsText] = useState(
-    (settings.openvpn.custom_domains || []).join(', ')
-  );
-  const [ovpnCidrsText, setOvpnCidrsText] = useState(
-    (settings.openvpn.custom_cidrs || []).join(', ')
-  );
-  const [saving, setSaving] = useState(false);
-  const lastExtDomainsRef = useRef((settings.openvpn.custom_domains || []).join(', '));
-  const lastExtCidrsRef = useRef((settings.openvpn.custom_cidrs || []).join(', '));
+  // Keep only edits here. A refresh can update untouched fields without discarding drafts.
+  const [draft, setDraft] = useState<Draft>({});
+  const [saving, setSaving] = useState<'settings' | 'startup' | null>(null);
+  const form = { ...settings, ...draft, openvpn: { ...settings.openvpn, ...draft.openvpn } };
+  const proxyOnly = settings.mode === 'system_proxy';
+  const port = Number(form.mixed_port);
+  const invalidPort = !Number.isInteger(port) || port < 1024 || port > 65535 || port === 29091;
+  const portError = invalidPort ? t('Укажите разные порты от 1024 до 65535, кроме 29091')
+    : port === settings.clash_api_port ? t('Порты локального прокси и API должны отличаться') : '';
 
-  useEffect(() => {
-    setForm(settings);
-    const nextDom = (settings.openvpn.custom_domains || []).join(', ');
-    const nextCidr = (settings.openvpn.custom_cidrs || []).join(', ');
-    if (nextDom !== lastExtDomainsRef.current) {
-      lastExtDomainsRef.current = nextDom;
-      setOvpnDomainsText(nextDom);
-    }
-    if (nextCidr !== lastExtCidrsRef.current) {
-      lastExtCidrsRef.current = nextCidr;
-      setOvpnCidrsText(nextCidr);
-    }
-  }, [settings]);
-
-  const parseCommaList = (txt: string) =>
-    txt
-      .split(/[,;\n]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-  const buildMergedForm = (base: AppSettings): AppSettings => ({
-    ...base,
-    openvpn: {
-      ...base.openvpn,
-      custom_domains: parseCommaList(ovpnDomainsText),
-      custom_cidrs: parseCommaList(ovpnCidrsText),
-    },
-  });
+  const parseCommaList = (txt: string) => txt.split(/[,;\n]+/).map(s => s.trim()).filter(Boolean);
 
   const handleSave = async () => {
-    setSaving(true);
+    if (portError || saving) return;
+    const { mixed_port, mtu, domains, cidrs, ...changes } = draft;
+    const patch: SettingsPatch = changes;
+    if (mixed_port !== undefined) patch.mixed_port = port;
+    if (mtu !== undefined) patch.mtu = Number(mtu);
+    if (domains !== undefined || cidrs !== undefined) {
+      patch.openvpn = { ...patch.openvpn };
+      if (domains !== undefined) patch.openvpn.custom_domains = parseCommaList(domains);
+      if (cidrs !== undefined) patch.openvpn.custom_cidrs = parseCommaList(cidrs);
+    }
+    setSaving('settings');
     try {
-      const next: AppSettings = {
-        ...form,
-        openvpn: {
-          ...form.openvpn,
-          custom_domains: parseCommaList(ovpnDomainsText),
-          custom_cidrs: parseCommaList(ovpnCidrsText),
-        },
-      };
-      await api.saveSettings(next);
+      await api.saveSettings(patch);
       await onRefreshAll();
+      setDraft(current => current === draft ? {} : current);
       onNotify(t('Параметры сохранены'));
     } catch (e: any) {
       onNotify(t('Не удалось сохранить настройки: {error}', { error: e.message }));
     } finally {
-      setSaving(false);
+      setSaving(null);
+    }
+  };
+
+  const saveStartup = async (key: 'launch_on_startup' | 'service_autostart', enabled: boolean) => {
+    setSaving('startup');
+    try {
+      await api.saveSettings({ [key]: enabled });
+      await onRefreshAll();
+      if (key === 'launch_on_startup') {
+        onNotify(enabled ? t('Автозапуск приложения включён') : t('Автозапуск приложения отключён'));
+      } else {
+        onNotify(enabled ? t('Демон будет запускаться вместе с macOS') : t('Демон будет запускаться по запросу'));
+      }
+    } catch (e: any) {
+      onNotify(t(key === 'launch_on_startup' ? 'Ошибка автозапуска: {error}' : 'Ошибка режима демона: {error}', { error: e.message }));
+    } finally {
+      setSaving(null);
     }
   };
 
@@ -116,7 +115,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
               aria-label={t('Совместимость с OpenVPN')}
               checked={form.openvpn.enabled}
               onChange={(e) =>
-                setForm({ ...form, openvpn: { ...form.openvpn, enabled: e.target.checked } })
+                setDraft({ ...draft, openvpn: { ...draft.openvpn, enabled: e.target.checked } })
               }
             />
             <span className="switch-track" />
@@ -134,9 +133,9 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
                 placeholder={t('Автопоиск в OpenVPN Connect или Tunnelblick')}
                 value={form.openvpn.gateway_host || ''}
                 onChange={(e) =>
-                  setForm({
-                    ...form,
-                    openvpn: { ...form.openvpn, gateway_host: e.target.value },
+                  setDraft({
+                    ...draft,
+                    openvpn: { ...draft.openvpn, gateway_host: e.target.value },
                   })
                 }
               />
@@ -146,8 +145,8 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
               <input
                 className="input mono"
                 placeholder="corp.example.com, intranet.example.com"
-                value={ovpnDomainsText}
-                onChange={(e) => setOvpnDomainsText(e.target.value)}
+                value={draft.domains ?? (settings.openvpn.custom_domains || []).join(', ')}
+                onChange={(e) => setDraft({ ...draft, domains: e.target.value })}
               />
             </div>
             <div>
@@ -155,8 +154,8 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
               <input
                 className="input mono"
                 placeholder="192.0.2.0/24"
-                value={ovpnCidrsText}
-                onChange={(e) => setOvpnCidrsText(e.target.value)}
+                value={draft.cidrs ?? (settings.openvpn.custom_cidrs || []).join(', ')}
+                onChange={(e) => setDraft({ ...draft, cidrs: e.target.value })}
               />
             </div>
             <div>
@@ -166,9 +165,9 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
                 placeholder={t('Автопоиск')}
                 value={form.openvpn.adapter_name}
                 onChange={(e) =>
-                  setForm({
-                    ...form,
-                    openvpn: { ...form.openvpn, adapter_name: e.target.value },
+                  setDraft({
+                    ...draft,
+                    openvpn: { ...draft.openvpn, adapter_name: e.target.value },
                   })
                 }
               />
@@ -211,42 +210,16 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
           <ToggleRow
             title={t('Открывать приложение при входе в macOS')}
             desc={t('По умолчанию автозапуск отключён')}
-            checked={Boolean(form.launch_on_startup)}
-            onChange={async (v) => {
-              const prevForm = form;
-              const next = buildMergedForm({ ...form, launch_on_startup: v });
-              setForm(next);
-              try {
-                await api.saveSettings(next);
-                await onRefreshAll();
-                onNotify(v ? t('Автозапуск приложения включён') : t('Автозапуск приложения отключён'));
-              } catch (e: any) {
-                setForm(prevForm);
-                onNotify(t('Ошибка автозапуска: {error}', { error: e.message }));
-              }
-            }}
+            disabled={!!saving}
+            checked={Boolean(settings.launch_on_startup)}
+            onChange={v => saveStartup('launch_on_startup', v)}
           />
           <ToggleRow
             title={t('Запускать демон вместе с macOS')}
             desc={t('Рекомендуем отключить, чтобы демон завершался при выходе из приложения')}
-            checked={Boolean(form.service_autostart)}
-            onChange={async (v) => {
-              const prevForm = form;
-              const next = buildMergedForm({ ...form, service_autostart: v });
-              setForm(next);
-              try {
-                await api.saveSettings(next);
-                await onRefreshAll();
-                onNotify(
-                  v
-                    ? t('Демон будет запускаться вместе с macOS')
-                    : t('Демон будет запускаться по запросу')
-                );
-              } catch (e: any) {
-                setForm(prevForm);
-                onNotify(t('Ошибка режима демона: {error}', { error: e.message }));
-              }
-            }}
+            disabled={!!saving}
+            checked={Boolean(settings.service_autostart)}
+            onChange={v => saveStartup('service_autostart', v)}
           />
         </div>
       </div>
@@ -266,7 +239,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
             <input
               className="input mono"
               value={form.remote_dns}
-              onChange={(e) => setForm({ ...form, remote_dns: e.target.value })}
+              onChange={(e) => setDraft({ ...draft, remote_dns: e.target.value })}
             />
           </div>
           <div>
@@ -274,7 +247,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
             <input
               className="input mono"
               value={form.direct_dns}
-              onChange={(e) => setForm({ ...form, direct_dns: e.target.value })}
+              onChange={(e) => setDraft({ ...draft, direct_dns: e.target.value })}
             />
           </div>
         </div>
@@ -285,7 +258,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
             <select
               className="select"
               value={form.domain_strategy}
-              onChange={(e) => setForm({ ...form, domain_strategy: e.target.value as DomainStrategy })}
+              onChange={(e) => setDraft({ ...draft, domain_strategy: e.target.value as DomainStrategy })}
             >
               <option value="prefer_ipv4">{t('Предпочитать IPv4')}</option>
               <option value="ipv4_only">{t('Только IPv4')}</option>
@@ -299,17 +272,25 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
               <input
                 className="input mono"
                 type="number"
+                aria-label={t('Локальный порт прокси')}
+                aria-invalid={!!portError}
+                aria-describedby={portError ? 'port-error' : undefined}
+                min={1024}
+                max={65535}
                 value={form.mixed_port}
-                onChange={(e) => setForm({ ...form, mixed_port: Number(e.target.value) })}
+                onChange={(e) => setDraft({ ...draft, mixed_port: e.target.value })}
               />
+              {portError && <div id="port-error" role="alert" style={{ color: 'var(--danger)' }}>{portError}</div>}
             </div>
             <div>
               <label className="text-muted">{t('MTU интерфейса TUN')}</label>
               <input
                 className="input mono"
                 type="number"
+                aria-label={t('MTU интерфейса TUN')}
+                disabled={proxyOnly}
                 value={form.mtu}
-                onChange={(e) => setForm({ ...form, mtu: Number(e.target.value) })}
+                onChange={(e) => setDraft({ ...draft, mtu: e.target.value })}
               />
             </div>
           </div>
@@ -318,51 +299,54 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, onRefreshAll, o
         <div className="grid-2">
           <ToggleRow
             title={t('Строгая маршрутизация')}
-            desc={t('Блокировать DNS и трафик вне интерфейса utun')}
-            checked={form.strict_route}
-            onChange={(v) => setForm({ ...form, strict_route: v })}
+            desc={proxyOnly ? t('MTU и строгая маршрутизация доступны только с TUN.')
+              : form.openvpn.enabled ? t('Отключена для совместимости с OpenVPN.')
+              : t('Блокировать DNS и трафик вне интерфейса utun')}
+            disabled={proxyOnly || form.openvpn.enabled}
+            checked={!proxyOnly && !form.openvpn.enabled && form.strict_route}
+            onChange={(v) => setDraft({ ...draft, strict_route: v })}
           />
           <ToggleRow
             title={t('Прямой доступ к .ru / РФ')}
             desc={t('Направлять домены .ru, .рф, сервисы Яндекса и VK, подсети РФ мимо VPN')}
             checked={form.direct_ru}
-            onChange={(v) => setForm({ ...form, direct_ru: v })}
+            onChange={(v) => setDraft({ ...draft, direct_ru: v })}
           />
           <ToggleRow
             title={t('Защита от .ru-зеркал ИИ-сервисов')}
             desc={t('Блокировать openai.ru и claude.ru, направлять google.ru через VPN')}
             checked={form.block_foreign_ru_mirrors}
-            onChange={(v) => setForm({ ...form, block_foreign_ru_mirrors: v })}
+            onChange={(v) => setDraft({ ...draft, block_foreign_ru_mirrors: v })}
           />
           <ToggleRow
             title={t('Защита WebRTC (блокировка STUN)')}
-            desc={t('Снижает риск раскрытия IP-адреса через WebRTC')}
+            desc={proxyOnly ? t('Блокирует только запросы STUN, отправленные через прокси.') : t('Снижает риск раскрытия IP-адреса через WebRTC')}
             checked={form.block_webrtc}
-            onChange={(v) => setForm({ ...form, block_webrtc: v })}
+            onChange={(v) => setDraft({ ...draft, block_webrtc: v })}
           />
           <ToggleRow
             title={t('Фрагментация TLS')}
             desc={t('Включите при фильтрации TLS ClientHello')}
             checked={form.tls_tricks}
-            onChange={(v) => setForm({ ...form, tls_tricks: v })}
+            onChange={(v) => setDraft({ ...draft, tls_tricks: v })}
           />
           <ToggleRow
             title={t('Прямой доступ к локальной сети')}
             desc={t('Подключаться к локальным устройствам и роутеру без VPN')}
             checked={form.bypass_lan}
-            onChange={(v) => setForm({ ...form, bypass_lan: v })}
+            onChange={(v) => setDraft({ ...draft, bypass_lan: v })}
           />
           <ToggleRow
             title={t('Проверка конфигурации (Dry Run)')}
             desc={t('Выполнить sing-box check без запуска TUN')}
             checked={form.dry_run_mode}
-            onChange={(v) => setForm({ ...form, dry_run_mode: v })}
+            onChange={(v) => setDraft({ ...draft, dry_run_mode: v })}
           />
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 2 }}>
-          <button className="btn btn-primary" disabled={saving} onClick={handleSave}>
-            {saving ? t('Сохранение…') : t('Сохранить настройки')}
+          <button className="btn btn-primary" disabled={!!saving || !!portError || !Object.keys(draft).length} onClick={handleSave}>
+            {saving === 'settings' ? t('Сохранение…') : t('Сохранить настройки')}
           </button>
         </div>
       </div>
@@ -374,15 +358,16 @@ const ToggleRow: React.FC<{
   title: string;
   desc: string;
   checked: boolean;
+  disabled?: boolean;
   onChange: (v: boolean) => void;
-}> = ({ title, desc, checked, onChange }) => (
+}> = ({ title, desc, checked, disabled, onChange }) => (
   <div className="panel-subtle between">
     <div>
       <div style={{ fontSize: 12.5, fontWeight: 500 }}>{title}</div>
       <div className="text-muted">{desc}</div>
     </div>
     <label className="switch">
-      <input type="checkbox" aria-label={title} checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      <input type="checkbox" aria-label={title} disabled={disabled} checked={checked} onChange={(e) => onChange(e.target.checked)} />
       <span className="switch-track" />
     </label>
   </div>

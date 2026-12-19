@@ -2,7 +2,7 @@
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-APP_VERSION="1.2.0"
+APP_VERSION="1.2.1"
 APP_NAME="Deffron Connect"
 BUNDLE_ID="com.myvpn.client.deffron"
 ASSETS="$SCRIPT_DIR/build/macos/DeffronConnect"

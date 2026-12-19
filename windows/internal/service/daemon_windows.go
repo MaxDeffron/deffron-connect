@@ -2,11 +2,10 @@ package service
 
 import (
 	"context"
-	"encoding/json"
-	"net"
-	"net/http"
+	"errors"
+	"os"
 	"path/filepath"
-	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/windows/svc"
@@ -16,242 +15,157 @@ import (
 	"myvpn/internal/netguard"
 )
 
-// Daemon обслуживает локальный HTTP IPC от имени Windows Service и управляет sing-box.exe и модулем DPI (winws.exe).
+// The daemon and children use the protected service installation. They never
+// execute files or read recovery instructions from the portable UI directory.
 type Daemon struct {
-	rootDir    string
-	dataDir    string
-	singBoxExe string
-	token      string
+	owner      string
+	runtimeDir string
 	runner     *engine.Runner
 	dpiRunner  *dpi.Runner
-	journal    *netguard.JournalStore
-	httpServer *http.Server
+	opMu       sync.Mutex
+	ctx        context.Context
+	cancel     context.CancelFunc
 	quitCh     chan struct{}
 }
 
-func NewDaemon(rootDir string) (*Daemon, error) {
-	dataDir := filepath.Join(rootDir, "data")
-	runtimeDir := filepath.Join(dataDir, "runtime")
-	singBoxExe := filepath.Join(rootDir, "bin", "sing-box.exe")
-
-	tok, err := EnsureIPCToken(dataDir)
-	if err != nil {
-		return nil, err
-	}
-
-	journal := netguard.NewJournalStore(dataDir)
-	d := &Daemon{
-		rootDir:    rootDir,
-		dataDir:    dataDir,
-		singBoxExe: singBoxExe,
-		token:      tok,
-		journal:    journal,
-		quitCh:     make(chan struct{}, 1),
-	}
-	d.runner = engine.NewRunner(singBoxExe, runtimeDir, func(_ error) {
-		// При остановке sing-box снимаем флаг TUN в журнале
-		if j, err := journal.Load(); err == nil && j != nil {
-			j.TunActive = false
-			if !j.ProxyActive && !j.DPIActive {
-				_ = journal.Clear()
-			} else {
-				_ = journal.Save(j)
-			}
-		}
-	})
-	d.dpiRunner = dpi.NewRunner(filepath.Join(rootDir, "bin", "zapret"), runtimeDir)
-	return d, nil
-}
-
-func (d *Daemon) StartHTTP() error {
-	// При старте службы проверяем, не осталось ли грязных хвостов после падения питания / BSOD (не стирая пользовательский ProxyActive)
-	netguard.StartupSelfHealForService(d.journal, d.singBoxExe)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/status", d.withAuth(d.handleStatus))
-	mux.HandleFunc("/v1/start", d.withAuth(d.handleStart))
-	mux.HandleFunc("/v1/stop", d.withAuth(d.handleStop))
-	mux.HandleFunc("/v1/dpi/start", d.withAuth(d.handleDPIStart))
-	mux.HandleFunc("/v1/dpi/stop", d.withAuth(d.handleDPIStop))
-	mux.HandleFunc("/v1/heal", d.withAuth(d.handleHeal))
-	mux.HandleFunc("/v1/quit", d.withAuth(d.handleQuit))
-
-	ln, err := net.Listen("tcp", ServiceListenAddr)
-	if err != nil {
-		return err
-	}
-	d.httpServer = &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-	go func() {
-		_ = d.httpServer.Serve(ln)
-	}()
-	return nil
-}
-
-func (d *Daemon) Shutdown() {
-	_ = d.runner.Stop()
-	_ = d.dpiRunner.Stop()
-	if d.httpServer != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = d.httpServer.Shutdown(ctx)
+func newDaemon(root, owner string) *Daemon {
+	runtimeDir := filepath.Join(root, "runtime")
+	ctx, cancel := context.WithCancel(context.Background())
+	return &Daemon{
+		owner: owner, runtimeDir: runtimeDir, ctx: ctx, cancel: cancel,
+		quitCh:    make(chan struct{}, 1),
+		runner:    engine.NewRunner(filepath.Join(root, "bin", "sing-box.exe"), runtimeDir, nil),
+		dpiRunner: dpi.NewRunner(filepath.Join(root, "bin", "zapret"), runtimeDir),
 	}
 }
 
-func (d *Daemon) withAuth(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		auth := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if d.token != "" && auth != d.token {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		next(w, r)
-	}
-}
-
-func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
-	running, startedAt := d.runner.IsRunning()
-	var startedUnix int64
-	if startedAt != nil {
-		startedUnix = startedAt.Unix()
-	}
-	logs := append(d.runner.RecentLogs(), d.dpiRunner.RecentLogs()...)
-	_ = json.NewEncoder(w).Encode(DaemonStatusResponse{
-		Running:        running,
-		StartedAtUnix:  startedUnix,
-		LastError:      d.runner.LastError(),
-		SingBoxVersion: d.runner.SingBoxVersion(),
-		DPI:            d.dpiRunner.Status(),
-		RecentLogs:     logs,
-	})
-}
-
-func (d *Daemon) handleStart(w http.ResponseWriter, r *http.Request) {
-	var req StartCoreRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		_ = json.NewEncoder(w).Encode(StartCoreResponse{OK: false, Error: err.Error()})
-		return
-	}
-
-	j, _ := d.journal.Load()
-	if j == nil {
-		j = &netguard.GuardJournal{}
-	}
-	j.TunActive = true
-	j.SingBoxExePath = d.singBoxExe
-	_ = d.journal.Save(j)
-
-	pid, err := d.runner.Start(req.ConfigJSON)
-	if err != nil {
-		j.TunActive = false
-		_ = d.journal.Save(j)
-		_ = json.NewEncoder(w).Encode(StartCoreResponse{OK: false, Error: err.Error()})
-		return
-	}
-	j.SingBoxPID = pid
-	_ = d.journal.Save(j)
-	_ = json.NewEncoder(w).Encode(StartCoreResponse{OK: true, PID: pid})
-}
-
-func (d *Daemon) handleStop(w http.ResponseWriter, _ *http.Request) {
-	_ = d.runner.Stop()
-	if j, err := d.journal.Load(); err == nil && j != nil {
-		j.TunActive = false
-		if !j.ProxyActive && !j.DPIActive {
-			_ = d.journal.Clear()
-		} else {
-			_ = d.journal.Save(j)
-		}
-	}
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
-}
-
-func (d *Daemon) handleDPIStart(w http.ResponseWriter, r *http.Request) {
-	var req StartDPIRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		_ = json.NewEncoder(w).Encode(StartCoreResponse{OK: false, Error: err.Error()})
-		return
-	}
-	j, _ := d.journal.Load()
-	if j == nil {
-		j = &netguard.GuardJournal{}
-	}
-	j.DPIActive = true
-	j.WinwsExePath = filepath.Join(d.rootDir, "bin", "zapret", "bin", "winws.exe")
-	_ = d.journal.Save(j)
-
-	pid, err := d.dpiRunner.Start(req.Spec)
-	if err != nil {
-		j.DPIActive = false
-		_ = d.journal.Save(j)
-		_ = json.NewEncoder(w).Encode(StartCoreResponse{OK: false, Error: err.Error()})
-		return
-	}
-	_ = json.NewEncoder(w).Encode(StartCoreResponse{OK: true, PID: pid})
-}
-
-func (d *Daemon) handleDPIStop(w http.ResponseWriter, _ *http.Request) {
-	_ = d.dpiRunner.Stop()
-	if j, err := d.journal.Load(); err == nil && j != nil {
-		j.DPIActive = false
-		if !j.ProxyActive && !j.TunActive {
-			_ = d.journal.Clear()
-		} else {
-			_ = d.journal.Save(j)
-		}
-	}
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
-}
-
-func (d *Daemon) handleHeal(w http.ResponseWriter, r *http.Request) {
-	var req HealRequest
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	if !req.DryRun {
-		_ = d.runner.Stop()
-		_ = d.dpiRunner.Stop()
-	}
-	rep := netguard.EmergencyReset(d.journal, d.singBoxExe, req.DryRun)
-	_ = json.NewEncoder(w).Encode(rep)
-}
-
-func (d *Daemon) handleQuit(w http.ResponseWriter, _ *http.Request) {
-	_ = d.runner.Stop()
-	_ = d.dpiRunner.Stop()
-	if j, err := d.journal.Load(); err == nil && j != nil {
-		j.TunActive = false
-		j.DPIActive = false
-		if !j.ProxyActive {
-			_ = d.journal.Clear()
-		} else {
-			_ = d.journal.Save(j)
-		}
-	}
-	_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+func (d *Daemon) requestQuit() {
 	select {
 	case d.quitCh <- struct{}{}:
 	default:
 	}
 }
 
-// Execute реализует интерфейс golang.org/x/sys/windows/svc.Handler для службы Windows.
-func (d *Daemon) Execute(_ []string, req <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
-	const cmdsAccepted = svc.AcceptStop | svc.AcceptShutdown
-	changes <- svc.Status{State: svc.StartPending}
+func (d *Daemon) serve(pipe *os.File) {
+	defer pipe.Close()
+	ctx, cancel := context.WithTimeout(d.ctx, 20*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(ctx, func() { pipe.Close() })
+	defer stop()
+	var req request
+	if err := readFrame(pipe, &req); err != nil {
+		_ = writeFrame(pipe, response{Error: err.Error()})
+		return
+	}
+	resp, err := d.dispatch(ctx, req)
+	if err != nil {
+		resp = response{Error: err.Error()}
+	}
+	_ = writeFrame(pipe, resp)
+	if req.Command == "quit" && err == nil {
+		d.requestQuit()
+	}
+}
 
-	if err := d.StartHTTP(); err != nil {
-		changes <- svc.Status{State: svc.Stopped}
+func (d *Daemon) dispatch(ctx context.Context, req request) (response, error) {
+	var result response
+	if (req.Command == "start") != (req.Core != nil) ||
+		(req.Command == "dpi/start") != (req.DPI != nil) ||
+		(req.Command == "heal") != (req.DryRun != nil) {
+		return result, errors.New("неверные параметры команды")
+	}
+	if req.Command == "status" {
+		result.Status = d.status()
+		return result, nil
+	}
+	d.opMu.Lock()
+	defer d.opMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	var err error
+	switch req.Command {
+	case "start":
+		cfg, buildErr := req.Core.build(d.runtimeDir)
+		if buildErr != nil {
+			return result, buildErr
+		}
+		result.PID, err = d.runner.Start(cfg)
+	case "stop":
+		err = d.runner.Stop()
+	case "dpi/start":
+		spec := *req.DPI
+		if err := dpi.ValidateLaunchSpec(spec); err != nil {
+			return result, err
+		}
+		// Detect the interface in the privileged runner.
+		spec.PhysicalIfIdx, spec.AdaptedTS = 0, false
+		result.PID, err = d.dpiRunner.Start(spec)
+	case "dpi/stop":
+		err = d.dpiRunner.Stop()
+	case "heal":
+		dry := *req.DryRun
+		report := &netguard.HealReport{Triggered: true, DryRun: dry}
+		if !dry {
+			err = errors.Join(d.runner.Stop(), d.dpiRunner.Stop())
+			report.Actions = []string{"Остановлены дочерние процессы службы"}
+		} else {
+			report.Actions = []string{"[Dry-Run] Остановка дочерних процессов службы"}
+		}
+		result.Heal = report
+	case "quit":
+		// Close the reply before signaling the service loop.
+	default:
+		return result, errors.New("неизвестная команда службы")
+	}
+	return result, err
+}
+
+func (d *Daemon) status() *DaemonStatusResponse {
+	running, startedAt := d.runner.IsRunning()
+	var startedUnix int64
+	if startedAt != nil {
+		startedUnix = startedAt.Unix()
+	}
+	return &DaemonStatusResponse{
+		Running:        running,
+		StartedAtUnix:  startedUnix,
+		LastError:      d.runner.LastError(),
+		SingBoxVersion: d.runner.SingBoxVersion(),
+		DPI:            d.dpiRunner.Status(),
+		RecentLogs:     append(d.runner.RecentLogs(), d.dpiRunner.RecentLogs()...),
+	}
+}
+
+func (d *Daemon) shutdown() {
+	d.cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		d.opMu.Lock()
+		defer d.opMu.Unlock()
+		_ = d.runner.Stop()
+		_ = d.dpiRunner.Stop()
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		// The process exiting closes both kill-on-close job handles.
+	}
+}
+
+func (d *Daemon) Execute(_ []string, req <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+	changes <- svc.Status{State: svc.StartPending}
+	if err := d.listen(); err != nil {
+		d.cancel()
 		return false, 1
 	}
-	changes <- svc.Status{State: svc.Running, Accepts: cmdsAccepted}
-
+	changes <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+	defer d.shutdown()
 	for {
 		select {
 		case <-d.quitCh:
 			changes <- svc.Status{State: svc.StopPending}
-			d.Shutdown()
 			return false, 0
 		case c, ok := <-req:
 			if !ok {
@@ -262,7 +176,6 @@ func (d *Daemon) Execute(_ []string, req <-chan svc.ChangeRequest, changes chan<
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
-				d.Shutdown()
 				return false, 0
 			}
 		}

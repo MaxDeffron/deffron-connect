@@ -98,6 +98,13 @@ func (s *Store) loadOrInit() error {
 	if s.data.Settings.PerApp.Targets == nil {
 		s.data.Settings.PerApp.Targets = []model.AppTargetRule{}
 	}
+	// Older state files may omit these ports. Keep the saved and runtime values in sync.
+	if s.data.Settings.MixedPort == 0 {
+		s.data.Settings.MixedPort = model.DefaultSettings().MixedPort
+	}
+	if s.data.Settings.ClashAPIPort == 0 {
+		s.data.Settings.ClashAPIPort = model.DefaultSettings().ClashAPIPort
+	}
 	if s.data.Settings.ClashAPISecret == "" {
 		s.data.Settings.ClashAPISecret = randomHex(16)
 	}
@@ -219,15 +226,18 @@ func (s *Store) UpdateSettings(next model.AppSettings) error {
 		next.DeviceHWID = s.data.Settings.DeviceHWID
 	}
 	// Автосинхронизация активного пресета при добавлении/удалении/переключении игр и программ
-	if next.PerApp.ActivePresetID != "" {
+	if next.PerApp.ActivePresetID != "" && (next.PerApp.Mode == model.PerAppWhitelist || next.PerApp.Mode == model.PerAppBlacklist) {
 		for i := range next.PerApp.Presets {
 			if next.PerApp.Presets[i].ID == next.PerApp.ActivePresetID {
+				// A mode switch starts a separate list, even for an older client
+				// that accidentally carried over the previous preset ID.
+				if next.PerApp.Presets[i].Mode != next.PerApp.Mode {
+					next.PerApp.ActivePresetID = ""
+					break
+				}
 				cpTargets := make([]model.AppTargetRule, len(next.PerApp.Targets))
 				copy(cpTargets, next.PerApp.Targets)
 				next.PerApp.Presets[i].Targets = cpTargets
-				if next.PerApp.Mode == model.PerAppWhitelist || next.PerApp.Mode == model.PerAppBlacklist {
-					next.PerApp.Presets[i].Mode = next.PerApp.Mode
-				}
 				break
 			}
 		}

@@ -204,3 +204,82 @@ func TestRemoteDNSForDPIOnly(t *testing.T) {
 	snap.State.Settings.DPI.UseRemoteDNS = false
 	checkDNS(check{"psynet.gg", rocketLeaguePath, "dns-direct", false})
 }
+
+func TestSharedProxyDoesNotOverrideBrowser(t *testing.T) {
+	for _, tc := range []struct {
+		appOnly  bool
+		failures int
+	}{{true, 0}, {false, 3}} {
+		var snap myvpnaudit.Snapshot
+		snap.State.Settings.PerApp.Mode = "whitelist"
+		process := ""
+		if tc.appOnly {
+			process = `"process_name":["DeffronConnect.exe"],`
+		}
+		cfg := `{"inbounds":[{"type":"mixed","tag":"mixed-in"}],"dns":{"final":"dns-remote"},"route":{"final":"direct","rules":[{` + process + `"inbound":["mixed-in"],"port":[443],"domain":["ipwho.is","api.ipify.org","ident.me"],"outbound":"proxy-select"}]}}`
+		m, err := sim.LoadSingBoxFromJSON([]byte(cfg), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := sim.Engine{Host: sim.DefaultUserPCTopology(), SingBox: m}
+		failed, checked := 0, 0
+		for _, f := range BuildAuditSuite(OptionsFromSnapshot(&snap), "DeffronConnect.exe") {
+			if f.MixedInbound != "mixed-in" || f.ProcessPath != firefoxPath {
+				continue
+			}
+			checked++
+			if ok, _ := EvaluateVerdict(e.TraceFlow(f)); !ok {
+				failed++
+			}
+		}
+		if checked != 3 || failed != tc.failures {
+			t.Fatalf("appOnly=%t checked=%d failed=%d", tc.appOnly, checked, failed)
+		}
+	}
+}
+
+func TestExplicitPolicyExpectations(t *testing.T) {
+	var s myvpnaudit.Snapshot
+	err := json.Unmarshal([]byte(`{"settings":{"per_app":{"mode":"whitelist","targets":[{"kind":"exe","value":"Discord.exe","enabled":true}]},"dpi":{"enabled":true,"bypass_vpn_for_dpi":true},"custom_rules":[{"enabled":true,"match":"domain_suffix","value":"discord.gg","outbound":"proxy"},{"enabled":true,"match":"domain","value":"gateway.discord.gg","outbound":"block"}]}}`), &s.State)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.DiscordInDPI = true
+	checked := 0
+	for _, f := range BuildUserHybridSuite(OptionsFromSnapshot(&s)) {
+		switch f.Domain {
+		case "gateway.discord.gg":
+			checked++
+			if f.ExpectPath != "reject" || f.ExpectDNS != "reject" {
+				t.Fatal(f)
+			}
+		case "finland1024.discord.media":
+			checked++
+			if f.ExpectPath != "vpn" {
+				t.Fatal(f)
+			}
+		}
+	}
+	if checked != 2 {
+		t.Fatal("Discord test cases missing")
+	}
+}
+
+func TestMixedNameHasNoDestinationIPYet(t *testing.T) {
+	var snap myvpnaudit.Snapshot
+	if err := json.Unmarshal([]byte(`{"settings":{"custom_rules":[
+		{"enabled":true,"match":"ip_cidr","value":"192.0.2.0/24","outbound":"block"},
+		{"enabled":true,"match":"domain","value":"web.test","outbound":"proxy"}
+	]}}`), &snap.State); err != nil {
+		t.Fatal(err)
+	}
+	o := OptionsFromSnapshot(&snap)
+	f := sim.FlowRequest{MixedInbound: "mixed-in", Domain: "web.test", DestIPv4: "192.0.2.8"}
+	if route, dns := o.customTargets(f); route != "vpn" || dns != "dns-remote" {
+		t.Fatal(route, dns)
+	}
+	f.MixedInbound = ""
+	if route, dns := o.customTargets(f); route != "reject" || dns != "dns-remote" {
+		t.Fatal(route, dns)
+	}
+}

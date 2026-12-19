@@ -41,7 +41,7 @@ var virtualAdapterTokens = []string{
 // DetectPhysicalInterfaceIndex безопасно (read-only через Win32 GetAdaptersAddresses + GetIpForwardTable)
 // определяет индекс реальной физической сетевой карты с выходом к домашнему роутеру (Ethernet / Wi-Fi).
 // Не теряет карту при наличии OpenVPN TAP ("Подключение по локальной сети"), Wintun, VMware или Hyper-V,
-// благодаря чему флаг --wf-iface=<idx> полностью изолирует виртуальный myvpn-tun от WinDivert!
+// благодаря чему флаг --wf-iface=<idx> полностью изолирует виртуальный deffron-tun от WinDivert!
 func DetectPhysicalInterfaceIndex() int {
 	gatewayCandidates := queryGatewayPhysicalAdapters()
 	routeMet := queryDefaultRouteMetrics()

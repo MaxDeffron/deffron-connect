@@ -89,7 +89,7 @@ func (c *Controller) checkExternalIP(ctx context.Context, via string, refresh bo
 	vpn := via == "vpn" && c.state == model.StateConnected
 	direct := via == "direct" && c.state == model.StateDisconnected
 	if c.shuttingDown || settings.DryRunMode || (!vpn && !direct) ||
-		(vpn && (settings.MixedPort == 0 || settings.MixedPort == settings.ClashAPIPort)) {
+		(vpn && (c.coreWarning != "" || settings.MixedPort == 0 || settings.MixedPort == settings.ClashAPIPort)) {
 		c.mu.Unlock()
 		return ExternalIPInfo{}
 	}

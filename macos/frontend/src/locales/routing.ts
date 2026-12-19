@@ -2,6 +2,10 @@ import type { PerAppPreset } from '../types/api';
 import type { useI18n } from '../i18n';
 
 export const routing = {
+  'Сначала действуют ваши блокировки, затем остальные пользовательские правила и правила приложений.': 'Custom blocks apply first, followed by other custom rules and app rules.',
+  'Пресет «{name}» сохранён. Для другого режима открыт пустой список.': 'Kept preset “{name}”. The new mode starts with an empty list.',
+  'Добавлено «{name}». Выберите режим в разделе «Приложения», чтобы включить список.': 'Added “{name}”. Choose a mode in Apps to activate the list.',
+  'Выберите режим списка для нового пресета.': 'Choose an app routing mode for the new preset.',
   '«{name}» добавлено в исключения VPN': '“{name}” added to VPN exclusions',
   'Ошибка сохранения: {error}': 'Could not save changes: {error}',
   'Добавить приложение': 'Add app',
@@ -22,8 +26,6 @@ export const routing = {
   'Пресет «{name}» сохранён ({count})': 'Preset “{name}” saved ({count})',
   'Пресет «{name}» удалён': 'Preset “{name}” deleted',
   'Маршрутизация приложений': 'App routing',
-  'Выберите, какие приложения используют VPN.': 'Choose which apps use the VPN.',
-  'Весь Mac': 'Entire Mac',
   'Только выбранные в VPN': 'Only selected apps use VPN',
   'Выбранные мимо VPN': 'Selected apps bypass VPN',
   'Пресет': 'Preset',
@@ -40,7 +42,6 @@ export const routing = {
   'Отмена': 'Cancel',
   'Пресет «{name}» ({count})': 'Preset “{name}” ({count})',
   'Приложения и папки ({count})': 'Apps and folders ({count})',
-  'В режиме «Весь Mac» список не действует': 'List inactive in Entire Mac mode',
   'Папка': 'Folder',
   'Файл .app': '.app bundle',
   'Список пуст. Выберите установленное приложение, папку или файл .app.': 'No apps yet. Select an installed app, folder or .app bundle.',

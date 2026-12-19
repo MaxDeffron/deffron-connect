@@ -5,6 +5,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 	"myvpn/internal/service"
@@ -103,4 +104,23 @@ func (w *Window) BeforeClose(ctx context.Context) bool {
 func (w *Window) Stop() {
 	w.quitting.Store(true)
 	w.tray.Remove()
+}
+
+// BoundedShutdown joins desktop exit and WM_ENDSESSION under one deadline.
+// If cleanup blocks, Windows may still end the process. The journal remains
+// available on the next launch until the actual proxy restore succeeds.
+func BoundedShutdown(timeout time.Duration, cleanup func(context.Context)) func() {
+	return sync.OnceFunc(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			cleanup(ctx)
+		}()
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	})
 }
