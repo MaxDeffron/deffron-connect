@@ -1,0 +1,236 @@
+package configgen
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"myvpn/internal/model"
+)
+
+var validDarwinUtunRe = regexp.MustCompile(`^utun[0-9]*$`)
+
+var ErrPortConflict = errors.New("Порты локального прокси и API должны отличаться")
+var ErrInvalidDNS = errors.New("Проверьте адрес и порт DNS-сервера")
+
+// BuildInput собирает входные параметры генератора конфига sing-box для macOS.
+type BuildInput struct {
+	Settings        model.AppSettings
+	Nodes           []model.Node
+	SelectedNodeTag string // "auto" или конкретный Tag ноды
+	CacheFilePath   string
+	LogFilePath     string
+	OpenVPNState    *OpenVPNRuntimeState
+}
+
+// BuildJSON генерирует отформатированный JSON-конфиг для официального sing-box v1.14+ на macOS.
+func BuildJSON(in BuildInput) ([]byte, error) {
+	cfg, err := BuildStruct(in)
+	if err != nil {
+		return nil, err
+	}
+	return json.MarshalIndent(cfg, "", "  ")
+}
+
+// SanitizeDarwinTunName приводит имя интерфейса к допустимому для ядра Darwin формату ("" или "utun[0-9]*").
+// Произвольные имена вроде "myvpn-tun" на macOS запрещены ядром XNU и приводят к ошибке старта TUN.
+func SanitizeDarwinTunName(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || s == "auto" {
+		return ""
+	}
+	if validDarwinUtunRe.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
+// BuildStruct собирает типизированную структуру SingConfig через послойный конвейер правил.
+func BuildStruct(in BuildInput) (*SingConfig, error) {
+	if len(in.Nodes) == 0 {
+		return nil, fmt.Errorf("в профиле нет ни одного сервера для генерации конфига")
+	}
+
+	settings := in.Settings
+	if settings.MixedPort == 0 {
+		settings.MixedPort = 20808
+	}
+	if settings.ClashAPIPort == 0 {
+		settings.ClashAPIPort = 29090
+	}
+	if settings.MixedPort == settings.ClashAPIPort {
+		return nil, ErrPortConflict
+	}
+	if settings.MTU == 0 {
+		settings.MTU = 9000
+	}
+	tunName := SanitizeDarwinTunName(settings.TunName)
+
+	// 1. Строим outbounds и endpoints из списка нод профиля
+	var nodeOutbounds []map[string]any
+	var endpoints []Endpoint
+	var allNodeTags []string
+
+	for _, n := range in.Nodes {
+		outMap, ep, err := buildNodeOutboundOrEndpoint(n, settings)
+		if err != nil {
+			return nil, err
+		}
+		allNodeTags = append(allNodeTags, n.Tag)
+		if ep != nil {
+			endpoints = append(endpoints, *ep)
+		} else {
+			nodeOutbounds = append(nodeOutbounds, outMap)
+		}
+	}
+
+	// 2. Прогоняем конвейер слоёв правил:
+	// System -> OpenVPN -> PerApp(Blacklist) -> Geo/Custom(.ru/Яндекс/Телемост) -> PerApp(Whitelist + STUN guard) -> Final(STUN guard + LAN)
+	bctx := &BuildContext{}
+	applyLayer0System(bctx, settings)
+	applyLayer1OpenVPN(bctx, settings, in.OpenVPNState)
+	if settings.PerApp.Mode == model.PerAppBlacklist {
+		applyLayer2PerApp(bctx, settings)
+	}
+	applyLayer3GeoAndCustom(bctx, settings)
+	if settings.PerApp.Mode == model.PerAppWhitelist {
+		applyLayer2PerApp(bctx, settings)
+	}
+	if err := applyLayer4Final(bctx, settings); err != nil {
+		return nil, err
+	}
+
+	// 3. Собираем Inbounds (macOS utun и локальный Mixed прокси)
+	var inbounds []Inbound
+	enableTUN := settings.Mode == model.ModeTUN || settings.Mode == model.ModeTUNAndProxy
+	if enableTUN {
+		strict := settings.StrictRoute && !bctx.DisableStrictRoute
+		inbounds = append(inbounds, Inbound{
+			Type:                "tun",
+			Tag:                 "tun-in",
+			InterfaceName:       tunName,
+			Address:             []string{"172.20.0.1/30", "fdfe:dcba:9875::1/126"},
+			MTU:                 settings.MTU,
+			AutoRoute:           true,
+			StrictRoute:         strict,
+			RouteExcludeAddress: bctx.RouteExcludeAddress,
+		})
+	}
+
+	inbounds = append(inbounds, Inbound{
+		Type:       "mixed",
+		Tag:        "mixed-in",
+		Listen:     "127.0.0.1",
+		ListenPort: settings.MixedPort,
+	})
+
+	// 4. Формируем группу выбора ноды (selector + urltest auto)
+	selectorMembers := append([]string{TagAutoBest}, allNodeTags...)
+	defaultChoice := TagAutoBest
+	if in.SelectedNodeTag != "" && in.SelectedNodeTag != TagAutoBest {
+		for _, t := range allNodeTags {
+			if t == in.SelectedNodeTag {
+				defaultChoice = t
+				break
+			}
+		}
+	}
+
+	testURL := defaultStr(settings.LatencyTestURL, "https://cp.cloudflare.com/generate_204")
+	var outbounds []map[string]any
+	outbounds = append(outbounds,
+		map[string]any{
+			"type":                        "selector",
+			"tag":                         TagProxySelect,
+			"outbounds":                   selectorMembers,
+			"default":                     defaultChoice,
+			"interrupt_exist_connections": true,
+		},
+		map[string]any{
+			"type":                        "urltest",
+			"tag":                         TagAutoBest,
+			"outbounds":                   allNodeTags,
+			"url":                         testURL,
+			"interval":                    "3m",
+			"tolerance":                   50,
+			"interrupt_exist_connections": false,
+		},
+	)
+	outbounds = append(outbounds, nodeOutbounds...)
+	outbounds = append(outbounds, bctx.ExtraOutbounds...)
+	outbounds = append(outbounds, map[string]any{
+		"type": "direct",
+		"tag":  TagDirect,
+	})
+
+	// 5. Собираем финальный DNS и финальный маршрут:
+	// При активном Per-App (Whitelist/Blacklist) FakeDNS принудительно выключен (защита от системного mDNSResponder).
+	perAppActive := settings.PerApp.Mode == model.PerAppWhitelist || settings.PerApp.Mode == model.PerAppBlacklist
+	useFakeIP := settings.EnableFakeDNS && !perAppActive
+
+	finalDNS := TagDNSRemote
+	if useFakeIP {
+		bctx.DNSRules = append(bctx.DNSRules, DNSRule{
+			Action:       "route",
+			Server:       TagDNSFake,
+			DisableCache: true,
+		})
+	}
+
+	finalRouteOutbound := TagProxySelect
+	if settings.PerApp.Mode == model.PerAppWhitelist {
+		finalRouteOutbound = TagDirect
+	}
+
+	resolverStrategy := string(settings.DomainStrategy)
+	if resolverStrategy == "" || resolverStrategy == string(model.StrategyAsIs) {
+		resolverStrategy = ""
+	}
+	clientDNSStrategy := resolverStrategy
+	if settings.DomainStrategy == model.StrategyPreferIPv4 || settings.DomainStrategy == "" {
+		clientDNSStrategy = string(model.StrategyIPv4Only)
+	}
+
+	cachePath := defaultStr(in.CacheFilePath, "cache.db")
+	cfg := &SingConfig{
+		Log: &LogConfig{
+			Level:     defaultStr(settings.LogLevel, "info"),
+			Output:    in.LogFilePath,
+			Timestamp: true,
+		},
+		DNS: &DNSConfig{
+			Servers:  bctx.DNSServers,
+			Rules:    bctx.DNSRules,
+			Final:    finalDNS,
+			Strategy: clientDNSStrategy,
+		},
+		Inbounds:  inbounds,
+		Endpoints: endpoints,
+		Outbounds: outbounds,
+		Route: &RouteConfig{
+			AutoDetectInterface: enableTUN,
+			FindProcess:         true,
+			DefaultDomainResolver: &DomainResolverRef{
+				Server:   TagDNSDirect,
+				Strategy: resolverStrategy,
+			},
+			Rules: bctx.RouteRules,
+			Final: finalRouteOutbound,
+		},
+		Experimental: &ExperimentalConfig{
+			CacheFile: &CacheFileConfig{
+				Enabled:     true,
+				Path:        cachePath,
+				StoreFakeIP: useFakeIP,
+			},
+			ClashAPI: &ClashAPIConfig{
+				ExternalController: fmt.Sprintf("127.0.0.1:%d", settings.ClashAPIPort),
+				Secret:             settings.ClashAPISecret,
+			},
+		},
+	}
+
+	return cfg, nil
+}

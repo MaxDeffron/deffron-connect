@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Deffron Connect</title>
+  <defs>
+    <linearGradient id="ember" x1="0" y1="0" x2="0.65" y2="1">
+      <stop stop-color="#FF994C"/>
+      <stop offset="1" stop-color="#FD552E"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#ember)" d="M12 5h22a27 27 0 0 1 0 54H1l8-13h25a14 14 0 0 0 0-28H4zM11 24h12L13 40H1z"/>
+  <circle fill="#FFB05D" cx="34" cy="32" r="8"/>
+</svg>

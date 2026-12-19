@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 112" preserveAspectRatio="none">
+  <defs>
+    <path id="route" d="M0 74C100 18 150 10 240 48S380 110 481 58 579 2 669-16"/>
+    <g id="band">
+      <use href="#route"/>
+      <use href="#route" y="6"/>
+      <use href="#route" y="12"/>
+      <use href="#route" y="18"/>
+      <use href="#route" y="24"/>
+    </g>
+  </defs>
+  <g fill="none" stroke="#000" stroke-width="1">
+    <use href="#band" y="-30"/>
+    <use href="#band"/>
+    <use href="#band" y="30"/>
+  </g>
+</svg>

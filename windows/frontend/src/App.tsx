@@ -1,0 +1,392 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useI18n, type MessageKey } from './i18n';
+import { api } from './api/client';
+import { APP_VERSION, applyBrandToDocument } from './brand/brandConfig';
+import { BrandSidebarLogo } from './brand/BrandVisuals';
+import { AppsTab } from './components/AppsTab';
+import { ConnectionsTab } from './components/ConnectionsTab';
+import { DPITab } from './components/DPITab';
+import { DashboardTab } from './components/DashboardTab';
+import { DebugModal, ResetDialog } from './components/DebugModal';
+import {
+  IconActivity,
+  IconGrid,
+  IconLifeBuoy,
+  IconLayers,
+  IconMoon,
+  IconPower,
+  IconSettings,
+  IconShield,
+  IconSun,
+  IconTerminal,
+  IconZap,
+} from './components/Icons';
+import { ProfilesTab } from './components/ProfilesTab';
+import { RulesTab } from './components/RulesTab';
+import { WindowClosePrompt } from './components/WindowClose';
+import { SettingsTab } from './components/SettingsTab';
+import { AppSettings, Profile, RuntimeStatus } from './types/api';
+
+type TabKey = 'dashboard' | 'dpi' | 'apps' | 'rules' | 'profiles' | 'connections' | 'settings';
+type RulesFilter = 'all' | 'dpi' | 'direct' | 'vpn' | 'block';
+
+const TAB_TITLES: Record<TabKey, MessageKey> = {
+  dashboard: 'Управление туннелем и узлами',
+  dpi: 'Управление обходом DPI',
+  apps: 'Раздельное туннелирование приложений',
+  rules: 'Правила, списки DPI и прямые маршруты',
+  profiles: 'Профили и подписки',
+  connections: 'Соединения и журнал ядра',
+  settings: 'Параметры сети, DNS и службы',
+};
+
+applyBrandToDocument();
+
+export const App: React.FC = () => {
+  const { t, locale, setLocale } = useI18n();
+  const [tab, setTab] = useState<TabKey>('dashboard');
+  const [rulesFilter, setRulesFilter] = useState<RulesFilter>('all');
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    return (localStorage.getItem('myvpn-theme') as 'dark' | 'light') || 'dark';
+  });
+  const [status, setStatus] = useState<RuntimeStatus | null>(null);
+  const [settings, setSettings] = useState<AppSettings | null>(null);
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [notice, setNotice] = useState('');
+  const [resetOpen, setResetOpen] = useState(false);
+  const [debugBundle, setDebugBundle] = useState<string | null>(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    localStorage.setItem('myvpn-theme', theme);
+  }, [theme]);
+
+  const notify = (msg: string) => {
+    setNotice(msg);
+    setTimeout(() => setNotice((cur) => (cur === msg ? '' : cur)), 4500);
+  };
+
+  const handleGoRules = (flt?: RulesFilter) => {
+    setRulesFilter(flt || 'all');
+    setTab('rules');
+  };
+
+  const refreshAll = useCallback(async () => {
+    const [st, profData, cfg] = await Promise.all([
+      api.getStatus(),
+      api.getProfiles(),
+      api.getSettings(),
+    ]);
+    setStatus(st);
+    setProfiles(profData.profiles || []);
+    setSettings(cfg);
+  }, []);
+
+  const settingsLoadedRef = useRef(false);
+  settingsLoadedRef.current = settings !== null;
+
+  useEffect(() => {
+    refreshAll().catch(() => {});
+    const id = setInterval(() => {
+      if (!settingsLoadedRef.current) {
+        refreshAll().catch(() => {});
+        return;
+      }
+      api.getStatus().then(setStatus).catch(() => {});
+    }, 1200);
+    return () => clearInterval(id);
+  }, [refreshAll]);
+
+  const showDiagnostics = async () => {
+    try {
+      const res = await api.getDebugBundle();
+      setDebugBundle(res.bundle);
+    } catch (e: any) {
+      notify(t('Ошибка диагностики') + ': ' + e.message);
+    }
+  };
+
+  const handleEmergencyReset = async () => {
+    try {
+      const rep = await api.healNetwork(false);
+      await refreshAll();
+      notify(t('Сброс сети выполнен') + ': ' + rep.actions.join(' · '));
+    } catch (e: any) {
+      notify(t('Ошибка сброса') + ': ' + e.message);
+    }
+  };
+
+  if (!status || !settings) {
+    return <div style={{ padding: 24 }} className="text-sub">{t('Инициализация клиента…')}</div>;
+  }
+
+  const isConnected = status.state === 'connected';
+  const dotClass =
+    status.state === 'connected'
+      ? 'status-dot online'
+      : status.state === 'connecting' || status.state === 'stopping'
+      ? 'status-dot pending'
+      : status.state === 'error'
+      ? 'status-dot error'
+      : 'status-dot';
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand-bar">
+          <BrandSidebarLogo theme={theme} state={status.state} />
+          <span className="badge mono" title={APP_VERSION}>{APP_VERSION}</span>
+        </div>
+
+        <div className="nav-section">
+          <div className="nav-section-label">{t('Рабочая область')}</div>
+          <div className="nav-list">
+            <button
+              className={`nav-item ${tab === 'dashboard' ? 'active' : ''}`}
+              onClick={() => setTab('dashboard')}
+            >
+              <span className="nav-item-left">
+                <IconPower size={14} />
+                <span>{t('Подключение')}</span>
+              </span>
+              <span className={dotClass} />
+            </button>
+            <button
+              className={`nav-item ${tab === 'dpi' ? 'active' : ''}`}
+              onClick={() => setTab('dpi')}
+            >
+              <span className="nav-item-left">
+                <IconZap size={14} />
+                <span>{t('Обход DPI')}</span>
+              </span>
+              {status.dpi?.running ? (
+                <span className="badge badge-success">{t('Вкл')}</span>
+              ) : (
+                <span className="status-dot" />
+              )}
+            </button>
+            <button
+              className={`nav-item ${tab === 'apps' ? 'active' : ''}`}
+              onClick={() => setTab('apps')}
+            >
+              <span className="nav-item-left">
+                <IconGrid size={14} />
+                <span>{t('Приложения')}</span>
+              </span>
+              {settings.per_app.mode !== 'global' && (
+                <span className="badge badge-info">
+                  {settings.per_app.mode === 'whitelist' ? t('В VPN') : t('Мимо VPN')}
+                </span>
+              )}
+            </button>
+            <button
+              className={`nav-item ${tab === 'rules' ? 'active' : ''}`}
+              onClick={() => {
+                setRulesFilter('all');
+                setTab('rules');
+              }}
+            >
+              <span className="nav-item-left">
+                <IconShield size={14} />
+                <span>{t('Правила и списки')}</span>
+              </span>
+            </button>
+            <button
+              className={`nav-item ${tab === 'profiles' ? 'active' : ''}`}
+              onClick={() => setTab('profiles')}
+            >
+              <span className="nav-item-left">
+                <IconLayers size={14} />
+                <span>{t('Подписки')}</span>
+              </span>
+              <span className="text-muted mono">{profiles.length}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="nav-section">
+          <div className="nav-section-label">{t('Мониторинг и среда')}</div>
+          <div className="nav-list">
+            <button
+              className={`nav-item ${tab === 'connections' ? 'active' : ''}`}
+              onClick={() => setTab('connections')}
+            >
+              <span className="nav-item-left">
+                <IconActivity size={14} />
+                <span>{t('Соединения и логи')}</span>
+              </span>
+            </button>
+            <button
+              className={`nav-item ${tab === 'settings' ? 'active' : ''}`}
+              onClick={() => setTab('settings')}
+            >
+              <span className="nav-item-left">
+                <IconSettings size={14} />
+                <span>{t('Настройки')}</span>
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <div className="sidebar-bottom">
+          <button className="btn" onClick={showDiagnostics}>
+            <IconTerminal size={14} />
+            <span>{t('Диагностика')}</span>
+          </button>
+          <button className="btn btn-danger" onClick={() => setResetOpen(true)}>
+            <IconLifeBuoy size={14} />
+            <span>{t('Аварийный сброс сети')}</span>
+          </button>
+        </div>
+      </aside>
+
+      <div className="workspace">
+        <header className="topbar">
+          <div className="row">
+            <span className="topbar-title">{t(TAB_TITLES[tab])}</span>
+            {settings.dry_run_mode && <span className="badge badge-warning">DRY-RUN</span>}
+          </div>
+          <div className="row">
+            <div className="language-switch" role="group" aria-label={t('Язык интерфейса')}>
+              {(['ru', 'en'] as const).map(code => (
+                <button
+                  key={code}
+                  lang={code}
+                  title={code === 'ru' ? 'Русский' : 'English'}
+                  aria-pressed={locale === code}
+                  onClick={() => {
+                    setLocale(code);
+                    if (code !== locale) setNotice('');
+                  }}
+                >
+                  {code.toUpperCase()}
+                </button>
+              ))}
+            </div>
+            <button
+              className="btn btn-ghost btn-icon"
+              title={theme === 'dark' ? t('Светлая тема') : t('Тёмная тема')}
+              onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}
+            >
+              {theme === 'dark' ? <IconSun size={14} /> : <IconMoon size={14} />}
+            </button>
+          </div>
+        </header>
+
+        <main className="content-scroll">
+          {status.self_heal_triggered && (
+            <div className="notice-bar">
+              <span>{t('Восстановление после сбоя')}: {status.self_heal_triggered}</span>
+            </div>
+          )}
+          {notice && (
+            <div className="notice-bar">
+              <span>{notice}</span>
+            </div>
+          )}
+
+          {tab === 'dashboard' && (
+            <DashboardTab
+              theme={theme}
+              status={status}
+              settings={settings}
+              profiles={profiles}
+              onRefreshAll={refreshAll}
+              onNotify={notify}
+              onGoProfiles={() => setTab('profiles')}
+              onGoApps={() => setTab('apps')}
+              onGoDPI={() => setTab('dpi')}
+            />
+          )}
+          {tab === 'dpi' && (
+            <DPITab
+              status={status}
+              settings={settings}
+              onRefreshAll={refreshAll}
+              onNotify={notify}
+              onGoRules={handleGoRules}
+            />
+          )}
+          {tab === 'apps' && (
+            <AppsTab
+              settings={settings}
+              onRefreshAll={refreshAll}
+              onNotify={notify}
+            />
+          )}
+          {tab === 'rules' && (
+            <RulesTab
+              status={status}
+              settings={settings}
+              initialFilter={rulesFilter}
+              onRefreshAll={refreshAll}
+              onNotify={notify}
+              onGoApps={() => setTab('apps')}
+            />
+          )}
+          {tab === 'profiles' && (
+            <ProfilesTab
+              profiles={profiles}
+              activeProfileId={status.active_profile_id}
+              onRefreshAll={refreshAll}
+              onNotify={notify}
+            />
+          )}
+          {tab === 'connections' && (
+            <ConnectionsTab
+              settings={settings}
+              onRefreshAll={refreshAll}
+              onNotify={notify}
+            />
+          )}
+          {tab === 'settings' && (
+            <SettingsTab
+              settings={settings}
+              status={status}
+              onRefreshAll={refreshAll}
+              onNotify={notify}
+              onGoRules={handleGoRules}
+            />
+          )}
+        </main>
+      </div>
+
+      <footer className="statusbar">
+        <div className="row" style={{ gap: 14 }}>
+          <span className="row" style={{ gap: 6 }}>
+            <span className={dotClass} />
+            <span>{isConnected ? t('Туннель активен') : t('VPN откл.')}</span>
+          </span>
+          <span className="row" style={{ gap: 6 }}>
+            <span className={status.dpi?.running ? 'status-dot online' : 'status-dot'} />
+            <span>{status.dpi?.running ? `DPI: ${status.dpi.active_preset || t('Активен')}` : t('DPI откл.')}</span>
+          </span>
+          <span className="mono">{t('Прокси')}: 127.0.0.1:{settings.mixed_port}</span>
+          <span>
+            {t('Служба')}: {status.service.running ? t('Активна') : status.service.installed ? t('Спит') : t('Не установлена')}
+          </span>
+        </div>
+        <div className="row" style={{ gap: 14 }}>
+          {settings.openvpn.enabled && (
+            <span>
+              OpenVPN: {status.openvpn.adapter_up ? status.openvpn.interface_name : t('Ожидание')}
+            </span>
+          )}
+          <span className="mono">{status.sing_box_version}</span>
+        </div>
+      </footer>
+
+      {debugBundle !== null && <DebugModal bundle={debugBundle} onClose={() => setDebugBundle(null)} />}
+      {resetOpen && (
+        <ResetDialog
+          onClose={() => setResetOpen(false)}
+          onConfirm={() => {
+            setResetOpen(false);
+            handleEmergencyReset();
+          }}
+        />
+      )}
+      <WindowClosePrompt />
+    </div>
+  );
+};
