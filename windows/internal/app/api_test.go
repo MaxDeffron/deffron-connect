@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"myvpn/internal/engine"
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
+	"myvpn/internal/testkit"
 )
 
 func TestCloneSettingsKeepsEmptyAppListsAsArrays(t *testing.T) {
@@ -38,16 +40,11 @@ func TestCloneSettingsKeepsEmptyAppListsAsArrays(t *testing.T) {
 func TestEndToEndAPIDryRunAndSafeDebugBundle(t *testing.T) {
 	tmpRoot := t.TempDir()
 
-	// Подключаем реальный sing-box.exe в тестовый bin/, если он есть в проекте
-	realSingBox := filepath.Join("..", "..", "bin", "sing-box.exe")
-	if data, err := os.ReadFile(realSingBox); err == nil {
-		_ = os.MkdirAll(filepath.Join(tmpRoot, "bin"), 0o755)
-		_ = os.WriteFile(filepath.Join(tmpRoot, "bin", "sing-box.exe"), data, 0o755)
-	} else {
-		t.Skip("sing-box.exe не найден для интеграционного теста")
-	}
-
+	bin := testkit.Runtime(t, integrity.Core)
 	ctrl := newTestController(t, tmpRoot)
+	ctrl.singBoxExe = filepath.Join(bin, "sing-box.exe")
+	ctrl.localRunner = engine.NewRunner(ctrl.singBoxExe, ctrl.runtimeDir, ctrl.onLocalCoreExited)
+
 	handler := NewAPIMiddleware(ctrl, nil)(nil)
 
 	// 1. Проверяем дефолтные настройки пользователя
@@ -110,5 +107,22 @@ func TestEndToEndAPIDryRunAndSafeDebugBundle(t *testing.T) {
 	}
 	if !strings.Contains(bundleResp.Bundle, "<redacted>") {
 		t.Fatal("в Safe Debug Bundle отсутствует маркер <redacted>")
+	}
+}
+
+func TestComponentCheckUsesOnlyPortableBin(t *testing.T) {
+	root := t.TempDir()
+	ctrl := newTestController(t, root)
+	handler := NewAPIMiddleware(ctrl, nil)(nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/components?path=private", nil))
+	var checks []integrity.Check
+	if rec.Code != 200 || rec.Header().Get("Cache-Control") != "no-store" || json.Unmarshal(rec.Body.Bytes(), &checks) != nil || len(checks) != 4 || checks[0].State != "missing" || checks[3].State != "optional" || strings.Contains(rec.Body.String(), filepath.Base(root)) || strings.Contains(rec.Body.String(), "private") {
+		t.Fatalf("%d: %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/components", nil))
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatal(rec.Code)
 	}
 }

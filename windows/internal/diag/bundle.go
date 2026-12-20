@@ -14,6 +14,7 @@ import (
 
 // BundleInput содержит все данные для формирования безопасного диагностического пакета.
 type BundleInput struct {
+	English    bool
 	Status     model.RuntimeStatus
 	Settings   model.AppSettings
 	ConfigJSON []byte
@@ -24,9 +25,15 @@ type BundleInput struct {
 
 // BuildSafeDebugBundle собирает Markdown-отчёт из обезличенных данных.
 func BuildSafeDebugBundle(in BundleInput) string {
+	localize := func(ru, en string) string {
+		if in.English {
+			return en
+		}
+		return ru
+	}
 	var b strings.Builder
 	st, s := in.Status, in.Settings
-	b.WriteString("# MyVPN Safe Debug Bundle\n\n")
+	b.WriteString("# Deffron Connect Safe Debug Bundle\n\n")
 	fmt.Fprintf(&b, "- **Generated** `%s` | **Arch** `%s` | **Core** `%s`\n",
 		time.Now().Format(time.DateTime), runtime.GOARCH, coreVersion(st.SingBoxVersion))
 	fmt.Fprintf(&b, "- **State** `%s` | **Mode** `%s` | profile=%t, self_heal=%t\n",
@@ -35,6 +42,8 @@ func BuildSafeDebugBundle(in BundleInput) string {
 	if !s.DryRunMode {
 		fmt.Fprintf(&b, "- **Windows Service** installed=%t, running=%t, app_is_admin=%t\n",
 			st.Service.Installed, st.Service.Running, st.Service.IsAdmin)
+		fmt.Fprintf(&b, "- **Kill Switch** armed=%t | **Failover** %s\n", st.KillSwitchActive,
+			known(st.Failover.State, "idle", "checking", "switching", "waiting", "switched"))
 		fmt.Fprintf(&b, "- **OpenVPN** enabled=%t, adapter_up=%t, routes=%d, dns_servers=%d\n",
 			s.OpenVPN.Enabled, st.OpenVPN.AdapterUp, st.OpenVPN.RoutesCount, len(st.OpenVPN.DNSServers))
 		fmt.Fprintf(&b, "- **DPI** enabled=%t, available=%t, running=%t, error=%t\n",
@@ -44,32 +53,32 @@ func BuildSafeDebugBundle(in BundleInput) string {
 		fmt.Fprintf(&b, "- **Last Error** `%s`\n", SanitizeLogText(st.LastError))
 	}
 
-	b.WriteString("\n## 1. Параметры клиента\n```json\n")
+	b.WriteString(localize("\n## 1. Параметры клиента\n```json\n", "\n## 1. Client settings\n```json\n"))
 	b.WriteString(formatJSON(settingsSummary(s)))
 	b.WriteString("\n```\n")
 
-	b.WriteString("\n## 2. Сетевые интерфейсы\n")
+	b.WriteString(localize("\n## 2. Сетевые интерфейсы\n", "\n## 2. Network interfaces\n"))
 	if s.DryRunMode {
-		b.WriteString("Сбор данных отключён в режиме Dry-Run.\n")
+		b.WriteString(localize("Сбор данных отключён в режиме Dry-Run.\n", "Adapter collection disabled in dry-run mode.\n"))
 	} else {
 		b.WriteString("```json\n")
 		b.WriteString(formatJSON(adapterSummary(in.Adapters)))
 		b.WriteString("\n```\n")
 	}
 
-	b.WriteString("\n## 3. Сводка сгенерированного конфига sing-box\n")
+	b.WriteString(localize("\n## 3. Сводка сгенерированного конфига sing-box\n", "\n## 3. Generated sing-box configuration\n"))
 	if in.ConfigErr != nil {
-		fmt.Fprintf(&b, "Ошибка генерации — `%s`\n", configErrorSummary(in.ConfigErr))
+		fmt.Fprintf(&b, localize("Ошибка генерации — `%s`\n", "Configuration error — `%s`\n"), configErrorSummary(in.ConfigErr))
 	} else {
-		fmt.Fprintf(&b, "В каждом списке показано до %d элементов.\n```json\n", maxConfigItems)
+		fmt.Fprintf(&b, localize("В каждом списке показано до %d элементов.\n```json\n", "Each list shows up to %d items.\n```json\n"), maxConfigItems)
 		b.WriteString(SanitizeSingConfigJSON(in.ConfigJSON))
 		b.WriteString("\n```\n")
 	}
 
 	const maxLogEntries = 40
-	fmt.Fprintf(&b, "\n## 4. Категории последних событий (до %d)\n```text\n", maxLogEntries)
+	fmt.Fprintf(&b, localize("\n## 4. Категории последних событий (до %d)\n```text\n", "\n## 4. Recent events by category (up to %d)\n```text\n"), maxLogEntries)
 	if len(in.RecentLogs) == 0 {
-		b.WriteString("(логов пока нет)\n")
+		b.WriteString(localize("(логов пока нет)\n", "(no events yet)\n"))
 	}
 	for _, entry := range in.RecentLogs[max(0, len(in.RecentLogs)-maxLogEntries):] {
 		stamp := "--:--:--"
@@ -80,7 +89,17 @@ func BuildSafeDebugBundle(in BundleInput) string {
 		fmt.Fprintf(&b, "[%s] [%s/%s] %s\n", stamp, source, logLevel(entry.Level), SanitizeLogText(entry.Message))
 	}
 	b.WriteString("```\n")
-	return b.String()
+	if !in.English {
+		return b.String()
+	}
+	// Translate only sanitized event labels. Never interpolate raw errors.
+	return strings.NewReplacer(
+		"нет серверов", "no servers",
+		"неподдерживаемый протокол", "unsupported protocol",
+		"не удалось разобрать JSON конфига для маскирования", "invalid configuration JSON",
+		configgen.ErrPortConflict.Error(), "Local proxy and API ports must be different",
+		configgen.ErrInvalidDNS.Error(), "Check the DNS server address and port",
+	).Replace(b.String())
 }
 
 func configErrorSummary(err error) string {
@@ -97,6 +116,10 @@ func configErrorSummary(err error) string {
 // правила, имена профилей и секреты, а в будущих версиях могут появиться новые поля.
 func settingsSummary(s model.AppSettings) map[string]any {
 	return map[string]any{
+		"kill_switch":              s.KillSwitch,
+		"failover_mode":            known(s.Failover.Mode, "smart", "same_country", "priority", "manual"),
+		"active_server_checks":     s.Failover.BackgroundChecks,
+		"auto_return":              s.Failover.AutoReturn,
 		"mixed_port":               s.MixedPort,
 		"clash_api_port":           s.ClashAPIPort,
 		"clash_auth":               s.ClashAPISecret != "",

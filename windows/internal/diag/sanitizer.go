@@ -138,7 +138,7 @@ func configSummary(section string, node map[string]any) map[string]any {
 		case "listen":
 			out[key] = known(text, "127.0.0.1", "0.0.0.0", "::1", "::")
 		case "interface_name":
-			out[key] = known(text, "myvpn-tun")
+			out[key] = known(text, "myvpn-tun", "deffron-tun")
 		case "address", "protocol":
 			out[key] = RedactedPlaceholder
 			if items, ok := value.([]any); ok && len(items) <= 2 {

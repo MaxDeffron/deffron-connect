@@ -17,7 +17,7 @@ func TestMatrixMissingFilesAreIncomplete(t *testing.T) {
 	var out, errOut bytes.Buffer
 	status := run([]string{"--json", "--matrix", dir}, &out, &errOut)
 	var got report
-	if json.Unmarshal(out.Bytes(), &got) != nil || status != 2 || got.Errors != 4 || len(got.Cases) != 4 || got.Passed != 0 || strings.Contains(out.String(), filepath.Base(dir)) || errOut.Len() != 0 {
+	if json.Unmarshal(out.Bytes(), &got) != nil || status != 2 || got.Errors != 7 || len(got.Cases) != 7 || got.Passed != 0 || strings.Contains(out.String(), filepath.Base(dir)) || errOut.Len() != 0 {
 		t.Fatalf("status %d, out %s, err %s", status, &out, &errOut)
 	}
 }

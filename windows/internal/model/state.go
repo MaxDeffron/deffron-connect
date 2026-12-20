@@ -114,6 +114,9 @@ type RuleCatalogGroup struct {
 
 // RuntimeStatus возвращается во фронтенд для отрисовки главного экрана.
 type RuntimeStatus struct {
+	KillSwitchUnknown bool            `json:"kill_switch_unknown"`
+	KillSwitchActive  bool            `json:"kill_switch_active"`
+	Failover          FailoverStatus  `json:"failover"`
 	State             ConnectionState `json:"state"`
 	ActiveProfileID   string          `json:"active_profile_id"`
 	SelectedNodeTag   string          `json:"selected_node_tag"`
@@ -121,6 +124,8 @@ type RuntimeStatus struct {
 	Mode              TunnelMode      `json:"mode"`
 	StartedAt         *time.Time      `json:"started_at,omitempty"`
 	LastError         string          `json:"last_error,omitempty"`
+	CoreWarning       string          `json:"core_warning,omitempty"`
+	ProxyWarning      string          `json:"proxy_warning,omitempty"`
 	Traffic           TrafficSample   `json:"traffic"`
 	Service           ServiceStatus   `json:"service"`
 	OpenVPN           OpenVPNLiveInfo `json:"openvpn"`

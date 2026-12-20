@@ -12,6 +12,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"myvpn/internal/integrity"
+	"myvpn/internal/model"
 )
 
 // Run this test executable as a minimal CLI. No sing-box installation or
@@ -46,7 +49,10 @@ func testRunner(t *testing.T) *Runner {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewRunner(exe, dir, nil)
+	r := NewRunner(exe, dir, nil)
+	// TestMain provides the synthetic version/check CLI in this test process.
+	r.hold = func(bool) (func(), error) { return func() {}, nil }
+	return r
 }
 
 func TestConcurrentChecksDoNotShareAConfigFile(t *testing.T) {
@@ -73,7 +79,7 @@ func TestConcurrentChecksDoNotShareAConfigFile(t *testing.T) {
 
 func TestCheckReportsMissingExecutable(t *testing.T) {
 	dir := t.TempDir()
-	r := NewRunner(filepath.Join(dir, "missing.exe"), dir, nil)
+	r := NewRunner(filepath.Join(dir, "sing-box.exe"), dir, nil)
 	if err := r.ValidateConfig([]byte("{}")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("lost original launch failure: %v", err)
 	}
@@ -134,5 +140,32 @@ func TestProbeRetriesOnlyLockedLaunch(t *testing.T) {
 	_, err = runProbe(ctx, func() ([]byte, error) { cancel(); return nil, locked })
 	if !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestInvalidImageLeavesExistingSessionAlone(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sing-box.exe")
+	if err := os.WriteFile(path, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRunner(path, dir, nil)
+	if got := r.SingBoxVersion(); got != "не проверен" {
+		t.Fatalf("reported %q", got)
+	}
+	var failure *integrity.Failure
+	if err := r.ValidateConfig(nil); !errors.As(err, &failure) || failure.State != "changed" {
+		t.Fatalf("config probe: %v", err)
+	}
+	for _, mode := range []model.TunnelMode{model.ModeTUN, model.ModeTUNAndProxy, model.ModeSystemProxy} {
+		g := &syntheticGuard{active: true}
+		s := model.DefaultSettings()
+		s.Mode = mode
+		if _, err := r.StartValidated(nil, s, g); !errors.As(err, &failure) || g.arms != 0 || g.releases != 0 || !g.active {
+			t.Fatalf("mode=%v err=%v guard=%+v", mode, err, g)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dir, "active-config.json")); !os.IsNotExist(err) {
+		t.Fatal("wrote a config before verifying the image")
 	}
 }

@@ -470,8 +470,55 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
   line-height: 1.55;
 }
 
+.switch input:disabled + .switch-track, .input:disabled { opacity: .5; cursor: default; }
+
+.switch input:focus-visible + .switch-track { outline: 2px solid var(--accent); outline-offset: 3px; }
+.settings-page, .protection-panel, .priority-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.settings-page { flex: none; gap: 12px; }
+.settings-actions { justify-content: flex-end; }
+.settings-actions[data-dirty=true] {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  background: var(--bg-surface);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  padding: 8px 12px;
+  box-shadow: var(--shadow-sm);
+}
+.protection-panel .text-muted { margin-top: 2px; line-height: 1.35; }
+.protection-panel .select { width: 184px; flex-shrink: 0; }
+.failover-options { align-items: stretch; }
+.failover-options .panel-subtle { align-items: flex-start; gap: 6px; }
+.priority-list {
+  border-left: 2px solid var(--border-strong);
+  padding-left: 12px;
+  gap: 6px;
+}
+.priority-list .priority-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.priority-list ol { margin: 0; padding: 0; max-height: 137px; overflow-y: auto; }
+.priority-list li { padding: 4px 0; border-top: 1px solid var(--border-subtle); }
+.priority-list button:first-of-type svg { transform: rotate(180deg); }
+
+.network-warnings[data-blocked=true] { background: var(--danger-soft); color: var(--danger-fg); }
+.network-warnings {
+  padding: 7px 16px;
+  font-size: 12px;
+  color: var(--warning-fg);
+  background: var(--warning-soft);
+  max-height: 20vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .notice-bar {
   display: flex;
+  gap: 8px;
+  overflow-wrap: anywhere;
   align-items: center;
   justify-content: space-between;
   padding: 7px 12px;
@@ -481,15 +528,6 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
   font-size: 12px;
 }
 
-.modal-overlay {
-  position: fixed;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.62);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  z-index: 50;
-}
 .modal-dialog {
   width: min(800px, 92vw);
   max-height: 85vh;
@@ -505,7 +543,11 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
 
 .tunnel-overview > .row:first-child { min-width: 0; }
 .tunnel-overview > .row:last-child { flex-shrink: 0; white-space: nowrap; }
+.tunnel-panel[data-blocked=true] .tunnel-overview { flex-wrap: wrap; }
+.tunnel-panel[data-blocked=true] .tunnel-overview > .row:last-child { flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .tunnel-summary { flex-wrap: wrap; }
+.preferred-server { overflow-wrap: anywhere; }
+.notice-bar[role=status] { position: sticky; top: 0; z-index: 2; }
 .tunnel-summary .server-tag {
   display: block;
   max-width: 160px;
@@ -534,9 +576,22 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
 }
 .tools-dialog:not([open]) { display: none; }
 .tools-dialog::backdrop { background: rgba(0, 0, 0, .62); }
+.tools-dialog:has(.app-picker) { width: min(860px, 94vw); }
+.app-picker { display: flex; flex-direction: column; gap: 12px; min-height: 0; }
 .tools-dialog.compact { width: min(430px, 90vw); }
 .tools-dialog p { line-height: 1.55; margin: 0; }
 .tools-dialog .btn { flex-shrink: 0; }
-.tools-dialog .textarea { min-height: 150px; height: 42vh; resize: none; }
+.tools-dialog .textarea { min-height: 92px; height: 31vh; resize: none; }
+.kit-check { padding: 10px 12px; }
+.kit-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px; margin-top: 6px; }
+.kit-item {
+  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 3px 8px;
+  padding: 6px 0; border-top: 1px solid var(--border-subtle);
+}
+.kit-item strong { color: var(--danger); font-size: 12px; }
+.kit-item[data-state="verified"] strong { color: var(--success); }
+.kit-item[data-state="optional"] strong { color: var(--text-muted); }
+.kit-item[data-state="locked"] strong { color: var(--warning); }
+.kit-item code { grid-column: 1 / -1; color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }
 .check-panel { padding: 12px; }
 .check-panel .text-sub { margin-top: 4px; line-height: 1.4; }

@@ -17,27 +17,27 @@ import (
 
 // RawAdapterInfo описывает снимок сетевого интерфейса macOS (utunX / tunX / tapX).
 type RawAdapterInfo struct {
-	FriendlyName string   `json:"friendly_name"`
-	Description  string   `json:"description"`
-	IfIndex      uint32   `json:"if_index"`
-	OperUp       bool     `json:"oper_up"`
-	PointToPoint bool     `json:"point_to_point"`
-	IPv4Prefixes []string `json:"ipv4_prefixes"`
-	RoutesCIDR   []string `json:"routes_cidr"`
-	DNSServers   []string `json:"dns_servers"`
-	DNSSuffixes  []string `json:"dns_suffixes"`
+	FriendlyName    string              `json:"friendly_name"`
+	Description     string              `json:"description"`
+	IfIndex         uint32              `json:"if_index"`
+	OperUp          bool                `json:"oper_up"`
+	PointToPoint    bool                `json:"point_to_point"`
+	IPv4Prefixes    []string            `json:"ipv4_prefixes"`
+	RoutesCIDR      []string            `json:"routes_cidr"`
+	DNSServers      []string            `json:"dns_servers"`
+	DNSSuffixes     []string            `json:"dns_suffixes"`
+	DomainResolvers map[string][]string `json:"domain_resolvers,omitempty"`
 }
 
 // DetectLiveOpenVPN считывает интерфейсы utun*, таблицу маршрутов BSD/macOS и scutil --dns.
 func DetectLiveOpenVPN(settings model.AppSettings) *configgen.OpenVPNRuntimeState {
-	adapters, scopedDomains, scopedDNS := CollectRawAdapters()
-	st := AnalyzeAdapters(adapters, scopedDomains, scopedDNS, settings)
+	st := AnalyzeAdapters(CollectRawAdapters(), settings)
 	st.GatewayIPs = DiscoverGatewayIPs(settings)
 	return st
 }
 
 // AnalyzeAdapters чистая детерминированная функция выделения активного корпоративного туннеля OpenVPN на macOS.
-func AnalyzeAdapters(adapters []RawAdapterInfo, scopedDomains, scopedDNS []string, settings model.AppSettings) *configgen.OpenVPNRuntimeState {
+func AnalyzeAdapters(adapters []RawAdapterInfo, settings model.AppSettings) *configgen.OpenVPNRuntimeState {
 	ourTun := strings.ToLower(strings.TrimSpace(settings.TunName))
 	explicitName := strings.ToLower(strings.TrimSpace(settings.OpenVPN.AdapterName))
 
@@ -91,20 +91,26 @@ func AnalyzeAdapters(adapters []RawAdapterInfo, scopedDomains, scopedDNS []strin
 		}
 	}
 
-	dnsList := uniqueSortedStrings(append(slices.Clone(chosen.DNSServers), scopedDNS...))
-	for _, dnsIP := range dnsList {
-		if addr, err := netip.ParseAddr(dnsIP); err == nil && addr.Is4() {
-			cidrs = append(cidrs, addr.String()+"/32")
+	dnsList := orderedServers(chosen.DNSServers)
+	allServers := slices.Clone(dnsList)
+	suffixes := slices.Clone(chosen.DNSSuffixes)
+	for suffix, servers := range chosen.DomainResolvers {
+		suffixes = append(suffixes, suffix)
+		allServers = append(allServers, servers...)
+	}
+	for _, dnsIP := range allServers {
+		if addr, err := netip.ParseAddr(dnsIP); err == nil && addr.Zone() == "" {
+			cidrs = append(cidrs, netip.PrefixFrom(addr, addr.BitLen()).String())
 		}
 	}
 
-	suffixes := normalizeDomainSuffixes(append(slices.Clone(chosen.DNSSuffixes), scopedDomains...))
 	return &configgen.OpenVPNRuntimeState{
-		AdapterUp:     true,
-		InterfaceName: chosen.FriendlyName,
-		RoutesCIDR:    uniqueSortedStrings(cidrs),
-		DNSServers:    dnsList,
-		DNSSuffixes:   suffixes,
+		AdapterUp:       true,
+		InterfaceName:   chosen.FriendlyName,
+		RoutesCIDR:      uniqueSortedStrings(cidrs),
+		DNSServers:      dnsList,
+		DNSSuffixes:     normalizeDomainSuffixes(suffixes),
+		DomainResolvers: chosen.DomainResolvers,
 	}
 }
 
@@ -151,9 +157,9 @@ func hasPrefixInSubnet(prefixes []string, sub string) bool {
 }
 
 // CollectRawAdapters читает живые интерфейсы, маршруты netstat -rn -f inet и резолверы scutil --dns на macOS.
-func CollectRawAdapters() ([]RawAdapterInfo, []string, []string) {
+func CollectRawAdapters() []RawAdapterInfo {
 	if runtime.GOOS != "darwin" {
-		return nil, nil, nil
+		return nil
 	}
 
 	routesByIf := map[string][]string{}
@@ -161,16 +167,17 @@ func CollectRawAdapters() ([]RawAdapterInfo, []string, []string) {
 		routesByIf = ParseDarwinNetstatRoutes(string(out))
 	}
 
-	var dnsByIf map[string][]string
-	var sfxByIf map[string][]string
-	var scopedDomains, scopedDNS []string
-	if out, err := exec.Command("/usr/sbin/scutil", "--dns").Output(); err == nil {
-		dnsByIf, sfxByIf, scopedDomains, scopedDNS = ParseDarwinScutilDNS(string(out))
-	}
-
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil, scopedDomains, scopedDNS
+		return nil
+	}
+	var dnsByIf map[string]InterfaceDNS
+	if out, err := exec.Command("/usr/sbin/scutil", "--dns").Output(); err == nil {
+		names := make(map[int]string, len(ifaces))
+		for _, iface := range ifaces {
+			names[iface.Index] = iface.Name
+		}
+		dnsByIf = ParseDarwinScutilDNS(string(out), names)
 	}
 
 	var out []RawAdapterInfo
@@ -197,18 +204,19 @@ func CollectRawAdapters() ([]RawAdapterInfo, []string, []string) {
 		}
 
 		out = append(out, RawAdapterInfo{
-			FriendlyName: iface.Name,
-			Description:  iface.Name,
-			IfIndex:      uint32(iface.Index),
-			OperUp:       isUp,
-			PointToPoint: isP2P,
-			IPv4Prefixes: prefixes,
-			RoutesCIDR:   routesByIf[iface.Name],
-			DNSServers:   dnsByIf[iface.Name],
-			DNSSuffixes:  sfxByIf[iface.Name],
+			FriendlyName:    iface.Name,
+			Description:     iface.Name,
+			IfIndex:         uint32(iface.Index),
+			OperUp:          isUp,
+			PointToPoint:    isP2P,
+			IPv4Prefixes:    prefixes,
+			RoutesCIDR:      routesByIf[iface.Name],
+			DNSServers:      dnsByIf[iface.Name].Servers,
+			DNSSuffixes:     dnsByIf[iface.Name].Suffixes,
+			DomainResolvers: dnsByIf[iface.Name].DomainResolvers,
 		})
 	}
-	return out, scopedDomains, scopedDNS
+	return out
 }
 
 // ParseDarwinNetstatRoutes разбирает вывод `netstat -rn -f inet` на macOS и разворачивает сокращённую BSD-запись подсетей
@@ -296,16 +304,22 @@ func ExpandBSDDestinationCIDR(dest string) string {
 	return p.Masked().String()
 }
 
-// ParseDarwinScutilDNS извлекает DNS-серверы и корпоративные домены из вывода `scutil --dns` на macOS.
-func ParseDarwinScutilDNS(output string) (dnsByIf map[string][]string, sfxByIf map[string][]string, scopedDomains []string, scopedDNS []string) {
-	dnsByIf = make(map[string][]string)
-	sfxByIf = make(map[string][]string)
+// InterfaceDNS keeps default resolvers separate from domain-specific ones.
+type InterfaceDNS struct {
+	Servers         []string
+	Suffixes        []string
+	DomainResolvers map[string][]string
+}
 
+// ParseDarwinScutilDNS associates each resolver block with one interface.
+// A private server address alone is not evidence of VPN ownership.
+func ParseDarwinScutilDNS(output string, names map[int]string) map[string]InterfaceDNS {
 	type block struct {
 		iface   string
 		domain  string
 		search  []string
 		servers []string
+		order   int
 	}
 	var cur *block
 	var blocks []block
@@ -340,45 +354,59 @@ func ParseDarwinScutilDNS(output string) (dnsByIf map[string][]string, sfxByIf m
 		case strings.HasPrefix(key, "search domain["):
 			cur.search = append(cur.search, val)
 		case strings.HasPrefix(key, "nameserver["):
-			if ip := net.ParseIP(val); ip != nil && ip.To4() != nil {
-				cur.servers = append(cur.servers, ip.To4().String())
+			if addr, err := netip.ParseAddr(val); err == nil && addr.Zone() == "" && addr.Unmap().IsGlobalUnicast() {
+				cur.servers = append(cur.servers, addr.Unmap().String())
 			}
+		case key == "order":
+			cur.order, _ = strconv.Atoi(val)
 		case key == "if_index":
-			// Формат macOS: `if_index : 18 (utun4)`
-			if l := strings.Index(val, "("); l != -1 {
-				if r := strings.Index(val[l:], ")"); r != -1 {
-					cur.iface = strings.TrimSpace(val[l+1 : l+r])
+			// scutil normally prints "18 (utun4)". Resolve bare indexes
+			// against the same interface snapshot, ignoring stale bindings.
+			index, label, _ := strings.Cut(val, "(")
+			n, err := strconv.Atoi(strings.TrimSpace(index))
+			if err != nil || n <= 0 {
+				continue
+			}
+			cur.iface = strings.TrimSpace(strings.TrimSuffix(label, ")"))
+			if names != nil {
+				if cur.iface != "" && names[n] != cur.iface {
+					cur.iface = ""
+					continue
 				}
+				cur.iface = names[n]
 			}
 		}
 	}
 	flush()
 
+	sort.SliceStable(blocks, func(i, j int) bool { return blocks[i].order < blocks[j].order })
+	byInterface := make(map[string]InterfaceDNS)
 	for _, b := range blocks {
-		isUtun := strings.HasPrefix(b.iface, "utun") || strings.HasPrefix(b.iface, "tun") || strings.HasPrefix(b.iface, "tap")
-		if b.iface != "" {
-			dnsByIf[b.iface] = append(dnsByIf[b.iface], b.servers...)
-			if b.domain != "" {
-				sfxByIf[b.iface] = append(sfxByIf[b.iface], b.domain)
+		if b.iface == "" || len(b.servers) == 0 {
+			continue
+		}
+		dns := byInterface[b.iface]
+		if b.domain == "" || b.domain == "." {
+			dns.Servers = orderedServers(append(dns.Servers, b.servers...))
+		} else {
+			domains := normalizeDomainSuffixes([]string{b.domain})
+			if len(domains) == 0 {
+				continue
 			}
-			sfxByIf[b.iface] = append(sfxByIf[b.iface], b.search...)
+			if dns.DomainResolvers == nil {
+				dns.DomainResolvers = make(map[string][]string)
+			}
+			// Preserve search names associated with a supplemental resolver
+			// without making that resolver a fallback for unrelated names.
+			for _, suffix := range append(domains, normalizeDomainSuffixes(b.search)...) {
+				dns.DomainResolvers[suffix] = orderedServers(append(dns.DomainResolvers[suffix], b.servers...))
+			}
+			dns.Suffixes = append(dns.Suffixes, domains...)
 		}
-		// Scoped корпоративные резолверы OpenVPN Connect / Tunnelblick (часто имеют приватный DNS 10.x / 172.16-31.x / 192.168.x и domain)
-		if (isUtun || hasPrivateIPv4(b.servers)) && b.domain != "" && !isReverseArpaDomain(b.domain) && b.domain != "local" {
-			scopedDomains = append(scopedDomains, b.domain)
-			scopedDNS = append(scopedDNS, b.servers...)
-		}
+		dns.Suffixes = normalizeDomainSuffixes(append(dns.Suffixes, b.search...))
+		byInterface[b.iface] = dns
 	}
-	return dnsByIf, sfxByIf, uniqueSortedStrings(scopedDomains), uniqueSortedStrings(scopedDNS)
-}
-
-func hasPrivateIPv4(ips []string) bool {
-	for _, s := range ips {
-		if ip := net.ParseIP(s); ip != nil && ip.IsPrivate() {
-			return true
-		}
-	}
-	return false
+	return byInterface
 }
 
 func isReverseArpaDomain(d string) bool {
@@ -389,15 +417,11 @@ func isReverseArpaDomain(d string) bool {
 func normalizeDomainSuffixes(raw []string) []string {
 	var out []string
 	for _, s := range raw {
-		clean := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(s, "*")))
-		clean = strings.TrimSuffix(clean, ".")
+		clean := strings.Trim(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "*"), ".")
 		if clean == "" || clean == "." || clean == "local" || isReverseArpaDomain(clean) {
 			continue
 		}
-		if !strings.HasPrefix(clean, ".") {
-			clean = "." + clean
-		}
-		out = append(out, clean)
+		out = append(out, "."+clean)
 	}
 	return uniqueSortedStrings(out)
 }

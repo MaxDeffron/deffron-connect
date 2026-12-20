@@ -1,7 +1,10 @@
 package netguard
 
 import (
+	"errors"
 	"fmt"
+	"net/netip"
+	"os"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -21,93 +24,211 @@ var (
 	defaultProxyBypassItems = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>"
 )
 
-// EnableSystemProxy включает системный прокси текущего пользователя (HKCU) и сохраняет откат в журнал.
+type proxyKey interface {
+	GetIntegerValue(string) (uint64, uint32, error)
+	GetStringValue(string) (string, uint32, error)
+	SetDWordValue(string, uint32) error
+	SetStringValue(string, string) error
+	DeleteValue(string) error
+}
+
+const (
+	missingServer uint8 = 1 << iota
+	missingOverride
+	missingEnable
+)
+
+func readProxy(k proxyKey) (s proxyState, err error) {
+	for name, field := range map[string]*string{"ProxyServer": &s.Server, "ProxyOverride": &s.Override} {
+		v, kind, err := k.GetStringValue(name)
+		switch {
+		case errors.Is(err, registry.ErrNotExist):
+			if name == "ProxyServer" {
+				s.Missing |= missingServer
+			} else {
+				s.Missing |= missingOverride
+			}
+		case err != nil:
+			return s, err
+		case kind != registry.SZ:
+			return s, fmt.Errorf("unexpected %s registry type", name)
+		default:
+			*field = v
+		}
+	}
+	enabled, kind, err := k.GetIntegerValue("ProxyEnable")
+	switch {
+	case errors.Is(err, registry.ErrNotExist):
+		s.Missing |= missingEnable
+	case err != nil:
+		return s, err
+	case kind != registry.DWORD:
+		return s, fmt.Errorf("unexpected ProxyEnable registry type")
+	default:
+		s.Enabled = uint32(enabled)
+	}
+	return s, nil
+}
+
+func (j *GuardJournal) ownsProxy(cur proxyState) bool {
+	if !j.ProxyActive {
+		return false
+	}
+	addr, err := netip.ParseAddrPort(j.OurProxyAddress)
+	if err != nil || addr.Addr() != netip.MustParseAddr("127.0.0.1") || addr.Port() == 0 {
+		return false
+	}
+	if j.PartialProxy != nil {
+		return *j.PartialProxy == cur
+	}
+	if cur.Missing != 0 || cur.Enabled != 1 || cur.Server != j.OurProxyAddress {
+		return false
+	}
+	// Earlier journals did not record the bypass list.
+	if j.OurProxyOverride == "" {
+		return cur.Override == defaultProxyBypassItems || strings.HasPrefix(cur.Override, defaultProxyBypassItems+";")
+	}
+	return cur.Override == j.OurProxyOverride
+}
+
+// writeProxy returns the exact last state we wrote. Recheck between writes
+// so an intervening edit never becomes part of our recovery snapshot.
+func writeProxy(k proxyKey, from, to proxyState) (proxyState, error) {
+	for _, f := range []struct {
+		name string
+		bit  uint8
+	}{{"ProxyServer", missingServer}, {"ProxyOverride", missingOverride}, {"ProxyEnable", missingEnable}} {
+		next := from
+		next.Missing = from.Missing&^f.bit | to.Missing&f.bit
+		switch f.bit {
+		case missingServer:
+			next.Server = to.Server
+		case missingOverride:
+			next.Override = to.Override
+		case missingEnable:
+			next.Enabled = to.Enabled
+		}
+		if next == from {
+			continue
+		}
+		cur, err := readProxy(k)
+		if err != nil {
+			return from, err
+		}
+		if cur != from {
+			return from, errors.New("настройки прокси изменены другой программой")
+		}
+		switch {
+		case to.Missing&f.bit != 0:
+			err = k.DeleteValue(f.name)
+		case f.bit == missingServer:
+			err = k.SetStringValue(f.name, to.Server)
+		case f.bit == missingOverride:
+			err = k.SetStringValue(f.name, to.Override)
+		default:
+			err = k.SetDWordValue(f.name, to.Enabled)
+		}
+		if err != nil {
+			return from, err
+		}
+		from = next
+	}
+	return from, nil
+}
+
 func EnableSystemProxy(store *JournalStore, listenPort uint16, extraBypass []string) error {
-	proxyAddr := fmt.Sprintf("127.0.0.1:%d", listenPort)
-
-	key, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsRegPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if listenPort == 0 {
+		return errors.New("неверный порт системного прокси")
+	}
+	k, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsRegPath, registry.QUERY_VALUE|registry.SET_VALUE)
 	if err != nil {
-		return fmt.Errorf("не удалось открыть реестр Internet Settings: %w", err)
-	}
-	defer key.Close()
-
-	prevEnable, _, _ := key.GetIntegerValue("ProxyEnable")
-	prevServer, _, _ := key.GetStringValue("ProxyServer")
-	prevOverride, _, _ := key.GetStringValue("ProxyOverride")
-
-	j, err := store.Load()
-	if err != nil || j == nil {
-		j = &GuardJournal{}
-	}
-	// Сохраняем исходные пользовательские настройки только если прокси ещё не был выставлен нами
-	if !j.ProxyActive && prevServer != proxyAddr {
-		j.PrevProxyEnable = prevEnable
-		j.PrevProxyServer = prevServer
-		j.PrevProxyOverride = prevOverride
-	}
-	j.ProxyActive = true
-	j.OurProxyAddress = proxyAddr
-	if err := store.Save(j); err != nil {
 		return err
 	}
-
+	defer k.Close()
 	bypass := defaultProxyBypassItems
 	if len(extraBypass) > 0 {
-		bypass = bypass + ";" + strings.Join(extraBypass, ";")
+		bypass += ";" + strings.Join(extraBypass, ";")
 	}
-
-	if err := key.SetDWordValue("ProxyEnable", 1); err != nil {
+	desired := proxyState{Server: fmt.Sprintf("127.0.0.1:%d", listenPort), Override: bypass, Enabled: 1}
+	if err := applyProxy(store, k, desired); err != nil {
 		return err
 	}
-	if err := key.SetStringValue("ProxyServer", proxyAddr); err != nil {
-		return err
-	}
-	if err := key.SetStringValue("ProxyOverride", bypass); err != nil {
-		return err
-	}
-
 	refreshWinINet()
 	return nil
 }
 
-// DisableSystemProxy откатывает системный прокси к состоянию до включения (или выключает ProxyEnable).
-func DisableSystemProxy(store *JournalStore, forceClear bool) (bool, error) {
-	key, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsRegPath, registry.QUERY_VALUE|registry.SET_VALUE)
+func applyProxy(store *JournalStore, k proxyKey, desired proxyState) error {
+	prev, err := readProxy(k)
+	if err != nil {
+		return err
+	}
+	j, err := store.Load()
+	if errors.Is(err, os.ErrNotExist) {
+		j = &GuardJournal{}
+	} else if err != nil {
+		return err
+	}
+	if !j.ownsProxy(prev) {
+		j.PrevProxyEnable = uint64(prev.Enabled)
+		j.PrevProxyServer = prev.Server
+		j.PrevProxyOverride = prev.Override
+		j.PrevProxyMissing = prev.Missing
+	}
+	j.ProxyActive, j.OurProxyAddress, j.OurProxyOverride = true, desired.Server, desired.Override
+	j.PartialProxy = nil
+	if err := store.Save(j); err != nil {
+		return err
+	}
+	cur, err := writeProxy(k, prev, desired)
+	if err != nil {
+		j.PartialProxy = &cur
+		_, rollbackErr := restoreProxy(store, j, k)
+		return errors.Join(err, rollbackErr)
+	}
+	return nil
+}
+
+// The legacy force flag never grants authority over another app's proxy.
+func DisableSystemProxy(store *JournalStore, _ bool) (bool, error) {
+	j, err := store.Load()
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !j.ProxyActive) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	defer key.Close()
-
-	curEnable, _, _ := key.GetIntegerValue("ProxyEnable")
-	curServer, _, _ := key.GetStringValue("ProxyServer")
-
-	j, _ := store.Load()
-	if j != nil && j.ProxyActive {
-		// Если до нас у пользователя не было своего прокси (или это был наш порт) — чисто выключаем
-		if j.PrevProxyEnable == 0 || j.PrevProxyServer == j.OurProxyAddress || forceClear {
-			_ = key.SetDWordValue("ProxyEnable", 0)
-		} else {
-			_ = key.SetDWordValue("ProxyEnable", uint32(j.PrevProxyEnable))
-			_ = key.SetStringValue("ProxyServer", j.PrevProxyServer)
-			_ = key.SetStringValue("ProxyOverride", j.PrevProxyOverride)
-		}
-		j.ProxyActive = false
-		if !j.TunActive && !j.DPIActive {
-			_ = store.Clear()
-		} else {
-			_ = store.Save(j)
-		}
-		refreshWinINet()
-		return true, nil
+	k, err := registry.OpenKey(registry.CURRENT_USER, internetSettingsRegPath, registry.QUERY_VALUE|registry.SET_VALUE)
+	if err != nil {
+		return false, err
 	}
-
-	if forceClear && curEnable != 0 {
-		_ = key.SetDWordValue("ProxyEnable", 0)
+	defer k.Close()
+	changed, err := restoreProxy(store, j, k)
+	if changed {
 		refreshWinINet()
-		return true, nil
 	}
-	_ = curServer
-	return false, nil
+	return changed, err
+}
+
+func restoreProxy(store *JournalStore, j *GuardJournal, k proxyKey) (bool, error) {
+	cur, err := readProxy(k)
+	if err != nil {
+		return false, err
+	}
+	owned := j.ownsProxy(cur)
+	if owned {
+		prev := proxyState{Server: j.PrevProxyServer, Override: j.PrevProxyOverride, Enabled: uint32(j.PrevProxyEnable), Missing: j.PrevProxyMissing}
+		written, err := writeProxy(k, cur, prev)
+		if err != nil {
+			j.PartialProxy = &written
+			return written != cur, errors.Join(err, store.Save(j))
+		}
+	}
+	j.ProxyActive = false
+	j.PartialProxy = nil
+	if !j.TunActive && !j.DPIActive {
+		return owned, store.Clear()
+	}
+	return owned, store.Save(j)
 }
 
 func refreshWinINet() {

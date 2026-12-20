@@ -26,15 +26,18 @@ type DNSConfig struct {
 }
 
 type DNSRule struct {
-	Domain       []string `json:"domain,omitempty"`
-	DomainSuffix []string `json:"domain_suffix,omitempty"`
-	DomainRegex  []string `json:"domain_regex,omitempty"`
-	ProcessName  []string `json:"process_name,omitempty"`
-	ProcessPath  []string `json:"process_path,omitempty"`
-	Action       string   `json:"action"` // "route" | "reject"
-	Server       string   `json:"server,omitempty"`
-	Strategy     string   `json:"strategy,omitempty"`
-	DisableCache bool     `json:"disable_cache,omitempty"`
+	MatchResponse bool     `json:"match_response,omitempty"`
+	ResponseCode  string   `json:"response_rcode,omitempty"`
+	Timeout       string   `json:"timeout,omitempty"`
+	Domain        []string `json:"domain,omitempty"`
+	DomainSuffix  []string `json:"domain_suffix,omitempty"`
+	DomainRegex   []string `json:"domain_regex,omitempty"`
+	ProcessName   []string `json:"process_name,omitempty"`
+	ProcessPath   []string `json:"process_path,omitempty"`
+	Action        string   `json:"action"` // "route" | "reject"
+	Server        string   `json:"server,omitempty"`
+	Strategy      string   `json:"strategy,omitempty"`
+	DisableCache  bool     `json:"disable_cache,omitempty"`
 }
 
 type Inbound struct {
@@ -107,6 +110,7 @@ type ExperimentalConfig struct {
 type CacheFileConfig struct {
 	Enabled     bool   `json:"enabled"`
 	Path        string `json:"path,omitempty"`
+	CacheID     string `json:"cache_id,omitempty"`
 	StoreFakeIP bool   `json:"store_fakeip,omitempty"`
 }
 
@@ -117,13 +121,14 @@ type ClashAPIConfig struct {
 
 // OpenVPNRuntimeState передаёт динамически обнаруженные параметры адаптера OpenVPN (для Этапа 2).
 type OpenVPNRuntimeState struct {
-	AdapterUp     bool
-	InterfaceName string
-	GatewayIPs    []string // Внешние IP/32 самого сервера OpenVPN (исключаются из TUN заранее!)
-	RoutesCIDR    []string
-	DNSServers    []string
-	DNSSuffixes   []string
-	ServerIP      string
+	AdapterUp       bool
+	InterfaceName   string
+	GatewayIPs      []string // Внешние IP/32 самого сервера OpenVPN (исключаются из TUN заранее!)
+	RoutesCIDR      []string
+	DNSServers      []string
+	DNSSuffixes     []string
+	DomainResolvers map[string][]string // NRPT suffix to ordered, dedicated resolvers.
+	ServerIP        string
 }
 
 // BuildContext хранит промежуточное состояние конвейера слоёв при генерации конфига.

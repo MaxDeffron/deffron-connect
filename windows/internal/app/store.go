@@ -49,6 +49,10 @@ func (s *Store) loadOrInit() error {
 	}
 	if err == nil {
 		var loaded persistedState
+		// Seed only new fields. An explicit false survives an upgrade and a
+		// missing mode still fails schema validation.
+		loaded.Settings.KillSwitch = true
+		loaded.Settings.Failover = model.DefaultFailoverSettings()
 		// Preserve the original bytes on a partial write or an incompatible schema.
 		if err := json.Unmarshal(b, &loaded); err != nil {
 			return err
@@ -77,6 +81,12 @@ func (s *Store) loadOrInit() error {
 	if s.data.Settings.Mode == "" {
 		s.data.Settings = model.DefaultSettings()
 	}
+	if s.data.Settings.Failover.Mode == "" {
+		s.data.Settings.Failover.Mode = model.DefaultFailoverSettings().Mode
+	}
+	if s.data.Settings.TunName == "myvpn-tun" || s.data.Settings.TunName == "" {
+		s.data.Settings.TunName = model.DefaultSettings().TunName
+	}
 	if s.data.Settings.DPI.Preset == "" {
 		s.data.Settings.DPI.Preset = "general"
 	}
@@ -97,6 +107,13 @@ func (s *Store) loadOrInit() error {
 	}
 	if s.data.Settings.PerApp.Targets == nil {
 		s.data.Settings.PerApp.Targets = []model.AppTargetRule{}
+	}
+	// Older state files may omit these ports. Keep the saved and runtime values in sync.
+	if s.data.Settings.MixedPort == 0 {
+		s.data.Settings.MixedPort = model.DefaultSettings().MixedPort
+	}
+	if s.data.Settings.ClashAPIPort == 0 {
+		s.data.Settings.ClashAPIPort = model.DefaultSettings().ClashAPIPort
 	}
 	if s.data.Settings.ClashAPISecret == "" {
 		s.data.Settings.ClashAPISecret = randomHex(16)
@@ -147,6 +164,10 @@ func (s *Store) saveLocked() error {
 
 func cloneSettings(in model.AppSettings) model.AppSettings {
 	out := in
+	out.Failover.Priority = make(map[string][]string, len(in.Failover.Priority))
+	for profile, order := range in.Failover.Priority {
+		out.Failover.Priority[profile] = append([]string{}, order...)
+	}
 	if in.OpenVPN.CustomDomains != nil {
 		out.OpenVPN.CustomDomains = append([]string(nil), in.OpenVPN.CustomDomains...)
 	}
@@ -219,15 +240,18 @@ func (s *Store) UpdateSettings(next model.AppSettings) error {
 		next.DeviceHWID = s.data.Settings.DeviceHWID
 	}
 	// Автосинхронизация активного пресета при добавлении/удалении/переключении игр и программ
-	if next.PerApp.ActivePresetID != "" {
+	if next.PerApp.ActivePresetID != "" && (next.PerApp.Mode == model.PerAppWhitelist || next.PerApp.Mode == model.PerAppBlacklist) {
 		for i := range next.PerApp.Presets {
 			if next.PerApp.Presets[i].ID == next.PerApp.ActivePresetID {
+				// A mode switch starts a separate list, even for an older client
+				// that accidentally carried over the previous preset ID.
+				if next.PerApp.Presets[i].Mode != next.PerApp.Mode {
+					next.PerApp.ActivePresetID = ""
+					break
+				}
 				cpTargets := make([]model.AppTargetRule, len(next.PerApp.Targets))
 				copy(cpTargets, next.PerApp.Targets)
 				next.PerApp.Presets[i].Targets = cpTargets
-				if next.PerApp.Mode == model.PerAppWhitelist || next.PerApp.Mode == model.PerAppBlacklist {
-					next.PerApp.Presets[i].Mode = next.PerApp.Mode
-				}
 				break
 			}
 		}
@@ -292,6 +316,9 @@ func (s *Store) UpsertProfile(p model.Profile, makeActive bool) error {
 		s.data.Profiles = append(s.data.Profiles, p)
 	}
 	if makeActive || s.data.ActiveProfileID == "" {
+		if s.data.ActiveProfileID != p.ID {
+			s.data.SelectedNodeTag = "auto"
+		}
 		s.data.ActiveProfileID = p.ID
 	}
 	if err := s.saveLocked(); err != nil {
@@ -312,7 +339,10 @@ func (s *Store) DeleteProfile(id string) error {
 		}
 	}
 	s.data.Profiles = filtered
+	s.data.Settings = cloneSettings(s.data.Settings)
+	delete(s.data.Settings.Failover.Priority, id)
 	if s.data.ActiveProfileID == id {
+		s.data.SelectedNodeTag = "auto"
 		if len(filtered) > 0 {
 			s.data.ActiveProfileID = filtered[0].ID
 		} else {

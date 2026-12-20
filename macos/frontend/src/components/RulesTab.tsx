@@ -73,10 +73,9 @@ export const RulesTab: React.FC<Props> = ({
     setBusyGroup(group.id);
     try {
       if (group.toggle_setting === 'direct_ru') {
-        await api.saveSettings({ ...settings, direct_ru: checked });
+        await api.saveSettings({ direct_ru: checked });
       } else if (group.toggle_setting === 'block_foreign_ru_mirrors') {
-        const next: AppSettings = {
-          ...settings,
+        const next = {
           block_foreign_ru_mirrors: checked,
           ...(checked && !settings.direct_ru ? { direct_ru: true } : {}),
         };
@@ -140,7 +139,6 @@ export const RulesTab: React.FC<Props> = ({
     };
     try {
       await api.saveSettings({
-        ...settings,
         custom_rules: [...(settings.custom_rules || []), nextRule],
       });
       setCustomValue('');
@@ -156,7 +154,7 @@ export const RulesTab: React.FC<Props> = ({
       r.id === id ? { ...r, enabled } : r
     );
     try {
-      await api.saveSettings({ ...settings, custom_rules: next });
+      await api.saveSettings({ custom_rules: next });
       await onRefreshAll();
     } catch (e: any) {
       onNotify(t('Ошибка изменения правила: {error}', { error: e.message }));
@@ -166,7 +164,7 @@ export const RulesTab: React.FC<Props> = ({
   const handleDeleteCustomRule = async (id: string) => {
     const next = (settings.custom_rules || []).filter((r) => r.id !== id);
     try {
-      await api.saveSettings({ ...settings, custom_rules: next });
+      await api.saveSettings({ custom_rules: next });
       await onRefreshAll();
       onNotify(t('Правило удалено'));
     } catch (e: any) {
@@ -240,7 +238,7 @@ export const RulesTab: React.FC<Props> = ({
             <div className="text-muted">{t('По приложениям')}</div>
             <div style={{ fontWeight: 600, marginTop: 2 }}>
               {settings.per_app.mode === 'global'
-                ? t('Весь трафик Mac')
+                ? t('Без списка приложений')
                 : settings.per_app.mode === 'whitelist'
                 ? t('Через VPN ({count})', { count: activeAppsCount })
                 : t('Мимо VPN ({count})', { count: activeAppsCount })}
@@ -289,7 +287,7 @@ export const RulesTab: React.FC<Props> = ({
             <div>
               <div className="panel-title">{t('Правила доменов и подсетей')}</div>
               <div className="text-muted">
-                {t('Эти правила имеют приоритет над встроенными списками .ru и защитой ИИ.')}
+                {t('Сначала действуют ваши блокировки, затем остальные пользовательские правила и правила приложений.')}
               </div>
             </div>
           </div>

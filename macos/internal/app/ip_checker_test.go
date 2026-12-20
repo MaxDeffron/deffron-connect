@@ -50,6 +50,9 @@ func TestExternalIPRoute(t *testing.T) {
 
 	c.state = model.StateConnected
 	check("POST", "?via=direct", http.StatusOK)
+	c.coreWarning = "unreachable"
+	check("POST", "?via=vpn", http.StatusOK)
+	c.coreWarning = ""
 	c.store.data.Settings.MixedPort = 0
 	check("POST", "?via=vpn", http.StatusOK)
 	c.store.data.Settings.MixedPort = c.store.data.Settings.ClashAPIPort

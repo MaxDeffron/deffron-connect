@@ -114,7 +114,24 @@ export interface DPILiveInfo {
   last_error?: string;
 }
 
+export interface FailoverSettings {
+  mode: 'smart' | 'same_country' | 'priority' | 'manual';
+  priority: Record<string, string[]>;
+  background_checks: boolean;
+  auto_return: boolean;
+  notify: boolean;
+}
+
+export interface FailoverStatus {
+  state: 'idle' | 'checking' | 'switching' | 'waiting' | 'switched';
+  from?: string;
+  to?: string;
+  sequence: number;
+}
+
 export interface AppSettings {
+  kill_switch: boolean;
+  failover: FailoverSettings;
   mode: TunnelMode;
   mixed_port: number;
   clash_api_port: number;
@@ -206,6 +223,9 @@ export interface ExternalIPInfo {
 }
 
 export interface RuntimeStatus {
+  kill_switch_active: boolean;
+  kill_switch_unknown?: boolean;
+  failover: FailoverStatus;
   state: ConnectionState;
   active_profile_id: string;
   selected_node_tag: string;
@@ -219,6 +239,8 @@ export interface RuntimeStatus {
   dpi: DPILiveInfo;
   sing_box_version: string;
   self_heal_triggered?: string;
+  core_warning?: string;
+  proxy_warning?: string;
 }
 
 export interface LiveConnection {

@@ -18,8 +18,9 @@ import (
 
 const createNoWindowFlag = 0x08000000
 
-// Runner управляет процессом winws.exe внутри Windows Job Object и чисто выгружает драйвер WinDivert при остановке.
+// Runner owns its child and job. WinDivert may be shared with unrelated programs.
 type Runner struct {
+	opMu        sync.Mutex
 	mu          sync.Mutex
 	zapretRoot  string
 	runtimeDir  string
@@ -47,6 +48,14 @@ func (r *Runner) IsAvailable() bool {
 
 // Start запускает (или горячо перезапускает с новой стратегией) winws.exe без консольных окон.
 func (r *Runner) Start(spec LaunchSpec) (int, error) {
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	release, err := HoldKit(r.zapretRoot, spec.PresetID)
+	if err != nil {
+		r.setError(err.Error())
+		return 0, err
+	}
+	defer release()
 	if spec.PhysicalIfIdx <= 0 {
 		spec.PhysicalIfIdx = DetectPhysicalInterfaceIndex()
 	}
@@ -61,10 +70,11 @@ func (r *Runner) Start(spec LaunchSpec) (int, error) {
 		}
 	}
 
+	if err := r.stopCurrent(); err != nil {
+		return 0, err
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	r.stopLocked()
 
 	cmd := exec.Command(exePath, args...)
 	cmd.Dir = r.runtimeDir
@@ -86,9 +96,13 @@ func (r *Runner) Start(spec LaunchSpec) (int, error) {
 		return 0, fmt.Errorf("%s", msg)
 	}
 
-	if job, jErr := assignKillOnCloseJob(cmd.Process.Pid); jErr == nil {
-		r.jobHandle = job
+	job, err := assignKillOnCloseJob(cmd.Process.Pid)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return 0, fmt.Errorf("DPI job: %w", err)
 	}
+	r.jobHandle = job
 
 	doneCh := make(chan struct{})
 	r.cmd = cmd
@@ -115,36 +129,34 @@ func (r *Runner) Start(spec LaunchSpec) (int, error) {
 	return cmd.Process.Pid, nil
 }
 
-// Stop останавливает winws.exe и полностью выгружает ядерный драйвер WinDivert (безопасно для античитов).
 func (r *Runner) Stop() error {
-	r.mu.Lock()
-	wasRunning := r.cmd != nil
-	r.stopLocked()
-	if wasRunning {
-		r.appendLogLocked("info", "dpi", "Модуль DPI остановлен, драйвер WinDivert выгружен")
-	}
-	r.mu.Unlock()
-
-	CleanupWinDivert()
-	return nil
+	r.opMu.Lock()
+	defer r.opMu.Unlock()
+	return r.stopCurrent()
 }
 
-func (r *Runner) stopLocked() {
-	doneCh := r.doneCh
-	if r.cmd != nil && r.cmd.Process != nil {
-		_ = r.cmd.Process.Kill()
+func (r *Runner) stopCurrent() error {
+	r.mu.Lock()
+	if r.cmd == nil {
+		r.mu.Unlock()
+		return nil
 	}
+	done := r.doneCh
+	_ = r.cmd.Process.Kill()
 	if r.jobHandle != 0 {
 		_ = windows.CloseHandle(r.jobHandle)
 		r.jobHandle = 0
 	}
-	r.cmd = nil
-	r.doneCh = nil
-	if doneCh != nil {
-		select {
-		case <-doneCh:
-		case <-time.After(2000 * time.Millisecond):
-		}
+	r.cmd, r.doneCh = nil, nil
+	r.appendLogLocked("info", "dpi", "Модуль DPI остановлен")
+	r.mu.Unlock()
+
+	// The final stdout/stderr readers also use mu.
+	select {
+	case <-done:
+		return nil
+	case <-time.After(2 * time.Second):
+		return fmt.Errorf("не удалось дождаться завершения процесса DPI")
 	}
 }
 
@@ -237,28 +249,6 @@ func (r *Runner) watchProcess(cmd *exec.Cmd, pipeWG *sync.WaitGroup, doneCh chan
 		}
 	}
 	r.mu.Unlock()
-}
-
-// CleanupWinDivert гарантированно завершает зависший winws.exe и выгружает драйвер WinDivert / WinDivert14 из ядра Windows.
-func CleanupWinDivert() []string {
-	var actions []string
-	runSilent := func(name string, args ...string) error {
-		c := exec.Command(name, args...)
-		c.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindowFlag, HideWindow: true}
-		return c.Run()
-	}
-
-	if runSilent("taskkill.exe", "/F", "/IM", "winws.exe") == nil {
-		actions = append(actions, "завершён процесс winws.exe")
-	}
-	for _, drv := range []string{"WinDivert", "WinDivert14"} {
-		if runSilent("sc.exe", "query", drv) == nil {
-			_ = runSilent("sc.exe", "stop", drv)
-			_ = runSilent("sc.exe", "delete", drv)
-			actions = append(actions, "выгружен ядерный драйвер "+drv)
-		}
-	}
-	return actions
 }
 
 func assignKillOnCloseJob(pid int) (windows.Handle, error) {

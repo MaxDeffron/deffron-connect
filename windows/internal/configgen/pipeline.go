@@ -1,9 +1,11 @@
 package configgen
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"myvpn/internal/model"
 )
@@ -50,7 +52,7 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 		settings.MTU = 9000
 	}
 	if settings.TunName == "" {
-		settings.TunName = "myvpn-tun"
+		settings.TunName = "deffron-tun"
 	}
 
 	// 1. Строим outbounds и endpoints из списка нод профиля
@@ -71,21 +73,20 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 		}
 	}
 
-	// 2. Прогоняем конвейер слоёв правил:
-	// System -> OpenVPN -> PerApp(Blacklist) -> Geo/Custom(.ru/Яндекс) -> PerApp(Whitelist) -> Final
-	// В режиме Whitelist включённый тумблер DirectRu и пользовательские правила срабатывают раньше прокси-списка,
-	// чтобы Яндекс и .ru открывались напрямую даже в браузере из Белого списка.
+	// First match wins. Preserve loop protection, OpenVPN and the opt-in
+	// regional exception, then let explicit app choices beat automatic DPI.
 	bctx := &BuildContext{}
 	applyLayer0System(bctx, settings)
 	applyLayer1OpenVPN(bctx, settings, in.OpenVPNState)
+	applyExplicitRules(bctx, settings)
 	if settings.PerApp.Mode == model.PerAppBlacklist {
 		applyLayer2PerApp(bctx, settings)
 	}
-	applyLayer2DPICoordination(bctx, settings)
-	applyLayer3GeoAndCustom(bctx, settings)
+	applyRegionalRules(bctx, settings)
 	if settings.PerApp.Mode == model.PerAppWhitelist {
 		applyLayer2PerApp(bctx, settings)
 	}
+	applyLayer2DPICoordination(bctx, settings)
 	if err := applyLayer4Final(bctx, settings); err != nil {
 		return nil, err
 	}
@@ -116,7 +117,8 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 		ListenPort: settings.MixedPort,
 	})
 
-	// 4. Формируем группу выбора ноды (selector + urltest auto)
+	// The app manages both selectors. A urltest group would probe the entire
+	// subscription even when periodic checks are disabled.
 	selectorMembers := append([]string{TagAutoBest}, allNodeTags...)
 	defaultChoice := TagAutoBest
 	if in.SelectedNodeTag != "" && in.SelectedNodeTag != TagAutoBest {
@@ -128,7 +130,7 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 		}
 	}
 
-	testURL := defaultStr(settings.LatencyTestURL, "https://cp.cloudflare.com/generate_204")
+	autoChoice := AutoNodeTag(in.Nodes)
 	var outbounds []map[string]any
 	outbounds = append(outbounds,
 		map[string]any{
@@ -139,13 +141,11 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 			"interrupt_exist_connections": true,
 		},
 		map[string]any{
-			"type":                        "urltest",
+			"type":                        "selector",
 			"tag":                         TagAutoBest,
 			"outbounds":                   allNodeTags,
-			"url":                         testURL,
-			"interval":                    "3m",
-			"tolerance":                   50,
-			"interrupt_exist_connections": false,
+			"default":                     autoChoice,
+			"interrupt_exist_connections": true,
 		},
 	)
 	outbounds = append(outbounds, nodeOutbounds...)
@@ -175,10 +175,7 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 		finalRouteOutbound = TagDirect
 	}
 
-	resolverStrategy := string(settings.DomainStrategy)
-	if resolverStrategy == "" || resolverStrategy == string(model.StrategyAsIs) {
-		resolverStrategy = ""
-	}
+	resolverStrategy := dnsStrategy(settings.DomainStrategy)
 	// Как в hiddify-core: пока пользователь явно не включил IPv6 (prefer_ipv6), клиентским приложениям
 	// отдаём только A-записи (ipv4_only), чтобы dual-stack сайты (mail.yandex.ru и др.) не ломились в IPv6.
 	clientDNSStrategy := resolverStrategy
@@ -187,6 +184,25 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 	}
 
 	cachePath := defaultStr(in.CacheFilePath, "cache.db")
+	// A cache file also persists selector changes, which would otherwise
+	// override the user's preference on reconnect. FakeIP is the only feature
+	// that needs persistence. Isolate it from other profiles' selectors.
+	cache := &CacheFileConfig{Enabled: useFakeIP, Path: cachePath, StoreFakeIP: useFakeIP}
+	if useFakeIP {
+		h := sha256.New()
+		fmt.Fprintf(h, "%q %q\n", defaultChoice, autoChoice)
+		for _, n := range in.Nodes {
+			fmt.Fprintf(h, "%q %q %q %q %d\n", n.ID, n.Tag, n.Protocol, n.Server, n.Port)
+		}
+		cache.CacheID = fmt.Sprintf("selectors-%x", h.Sum(nil)[:16])
+	}
+	// sing-box 1.14 rejects legacy rule-level strategy anywhere in a DNS
+	// configuration using response evaluation. Keep the global strategy.
+	if slices.ContainsFunc(bctx.DNSRules, func(r DNSRule) bool { return r.Action == "evaluate" }) {
+		for i := range bctx.DNSRules {
+			bctx.DNSRules[i].Strategy = ""
+		}
+	}
 	cfg := &SingConfig{
 		Log: &LogConfig{
 			Level:     defaultStr(settings.LogLevel, "info"),
@@ -213,11 +229,7 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 			Final: finalRouteOutbound,
 		},
 		Experimental: &ExperimentalConfig{
-			CacheFile: &CacheFileConfig{
-				Enabled:     true,
-				Path:        cachePath,
-				StoreFakeIP: useFakeIP,
-			},
+			CacheFile: cache,
 			ClashAPI: &ClashAPIConfig{
 				ExternalController: fmt.Sprintf("127.0.0.1:%d", settings.ClashAPIPort),
 				Secret:             settings.ClashAPISecret,
@@ -226,4 +238,28 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 	}
 
 	return cfg, nil
+}
+
+// AutoNodeTag makes a deterministic initial choice without network traffic.
+// Keep subscription order for ties and prefer untested servers to failed ones.
+func AutoNodeTag(nodes []model.Node) string {
+	if len(nodes) == 0 {
+		return ""
+	}
+	best := &nodes[0]
+	for i := 1; i < len(nodes); i++ {
+		ms, prev := nodes[i].LastPingMs, best.LastPingMs
+		if ms > 0 && (prev <= 0 || ms < prev) || ms == 0 && prev < 0 {
+			best = &nodes[i]
+		}
+	}
+	return best.Tag
+}
+
+// An unspecified strategy leaves address selection to sing-box.
+func dnsStrategy(strategy model.DomainStrategy) string {
+	if strategy == model.StrategyAsIs {
+		return ""
+	}
+	return string(strategy)
 }

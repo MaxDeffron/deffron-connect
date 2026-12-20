@@ -46,7 +46,6 @@ func locateTestSingBox() (string, string) {
 	if runtime.GOOS == "windows" {
 		candidates = append(candidates,
 			struct{ src, name string }{filepath.Join("..", "..", "bin", "sing-box.exe"), "sing-box.exe"},
-			struct{ src, name string }{filepath.Join("..", "..", "..", "my-vpn", "bin", "sing-box.exe"), "sing-box.exe"},
 		)
 	}
 	for _, c := range candidates {

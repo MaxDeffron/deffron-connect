@@ -1,7 +1,9 @@
 package configgen
 
 import (
+	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"myvpn/internal/model"
@@ -16,8 +18,8 @@ func applyLayer1OpenVPN(ctx *BuildContext, settings model.AppSettings, ovpn *Ope
 	ctx.DisableStrictRoute = true
 
 	// КРИТИЧНО для 2FA/SSO в OpenVPN Connect: исключаем внешний IP самого сервера OpenVPN (например vpn.example.org)
-	// из маршрутов нашего Wintun ДАЖЕ ДО ТОГО, как адаптер OpenVPN поднялся!
-	// Тогда сокет ovpnagent.exe сразу биндится к физической сетевой карте и НЕ рвётся при обновлении маршрутов!
+	// из маршрутов нашего utun ДАЖЕ ДО ТОГО, как адаптер OpenVPN поднялся!
+	// Сокет OpenVPN остаётся привязанным к физической сетевой карте при обновлении маршрутов.
 	if ovpn != nil {
 		var gwCIDRs []string
 		if ovpn.ServerIP != "" {
@@ -74,45 +76,7 @@ func applyLayer1OpenVPN(ctx *BuildContext, settings model.AppSettings, ovpn *Ope
 		})
 	}
 
-	var corpSuffixes []string
-	for _, s := range append(slices.Clone(ovpn.DNSSuffixes), settings.OpenVPN.CustomDomains...) {
-		s = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(s, "*")))
-		if s != "" && s != "." {
-			corpSuffixes = append(corpSuffixes, s)
-		}
-	}
-	corpSuffixes = dedupStrings(corpSuffixes)
-
-	if len(ovpn.DNSServers) > 0 {
-		ctx.DNSServers = append(ctx.DNSServers, map[string]any{
-			"type":   "udp",
-			"tag":    TagDNSOVPN,
-			"server": ovpn.DNSServers[0],
-			"detour": TagDirectOVPN,
-		})
-		if len(corpSuffixes) > 0 {
-			ctx.DNSRules = append(ctx.DNSRules, DNSRule{
-				DomainSuffix: corpSuffixes,
-				Action:       "route",
-				Server:       TagDNSOVPN,
-				Strategy:     string(settings.DomainStrategy),
-			})
-		}
-		ctx.DNSRules = append(ctx.DNSRules,
-			DNSRule{
-				Domain:       []string{"localhost"},
-				DomainSuffix: []string{".localhost"},
-				Action:       "route",
-				Server:       TagDNSDirect,
-			},
-			DNSRule{
-				DomainRegex: []string{`^[^.]+$`},
-				Action:      "route",
-				Server:      TagDNSOVPN,
-				Strategy:    string(settings.DomainStrategy),
-			},
-		)
-	}
+	corpSuffixes := corporateDNS(ctx, settings, ovpn)
 
 	if len(corpSuffixes) > 0 {
 		ctx.RouteRules = append(ctx.RouteRules, RouteRule{
@@ -134,6 +98,89 @@ func applyLayer1OpenVPN(ctx *BuildContext, settings model.AppSettings, ovpn *Ope
 			Outbound:    TagDirectOVPN,
 		},
 	)
+}
+
+// sing-box matches the apex and subdomains only when the suffix has no
+// leading dot. The adapter detector normalizes scoped zones with a leading dot.
+func corporateSuffix(s string) string {
+	return strings.Trim(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(s)), "*"), ".")
+}
+
+func corporateDNS(ctx *BuildContext, settings model.AppSettings, ovpn *OpenVPNRuntimeState) []string {
+	ctx.DNSRules = append(ctx.DNSRules, DNSRule{
+		Domain: []string{"localhost"}, DomainSuffix: []string{".localhost"},
+		Action: "route", Server: TagDNSDirect,
+	})
+	var suffixes []string
+	for _, s := range append(slices.Clone(ovpn.DNSSuffixes), settings.OpenVPN.CustomDomains...) {
+		if s := corporateSuffix(s); s != "" {
+			suffixes = append(suffixes, s)
+		}
+	}
+
+	// Reserve the original adapter tags first. A policy can reuse a server
+	// without changing its priority or adding it as a default fallback.
+	tags := make(map[string]string)
+	register := func(servers []string) []string {
+		var ordered []string
+		for _, ip := range dedupStrings(servers) {
+			if tags[ip] == "" {
+				tag := TagDNSOVPN
+				if len(tags) > 0 {
+					tag += "-" + strconv.Itoa(len(tags)+1)
+				}
+				tags[ip] = tag
+				ctx.DNSServers = append(ctx.DNSServers, map[string]any{
+					"type": "udp", "tag": tag, "server": ip, "detour": TagDirectOVPN,
+				})
+			}
+			ordered = append(ordered, tags[ip])
+		}
+		return ordered
+	}
+	defaults := register(ovpn.DNSServers)
+	policies := slices.Sorted(maps.Keys(ovpn.DomainResolvers))
+	slices.SortStableFunc(policies, func(a, b string) int {
+		return len(corporateSuffix(b)) - len(corporateSuffix(a))
+	})
+	for _, key := range policies {
+		suffix := corporateSuffix(key)
+		if suffix == "" {
+			continue
+		}
+		suffixes = append(suffixes, suffix)
+		if servers := register(ovpn.DomainResolvers[key]); len(servers) > 0 {
+			appendCorporateRules(ctx, DNSRule{DomainSuffix: []string{suffix}}, servers)
+		}
+	}
+	suffixes = dedupStrings(suffixes)
+	appendCorporateRules(ctx, DNSRule{DomainSuffix: suffixes, DomainRegex: []string{`^[^.]+$`}}, defaults)
+	return suffixes
+}
+
+// A terminal route or rejection prevents a failed corporate query from
+// continuing to broader rules or public DNS.
+func appendCorporateRules(ctx *BuildContext, match DNSRule, servers []string) {
+	if len(servers) == 0 {
+		match.Action = "reject"
+		ctx.DNSRules = append(ctx.DNSRules, match)
+		return
+	}
+	for i, tag := range servers {
+		rule := match
+		rule.Server = tag
+		if i == len(servers)-1 {
+			rule.Action = "route"
+			ctx.DNSRules = append(ctx.DNSRules, rule)
+			break
+		}
+		rule.Action = "evaluate"
+		rule.Timeout = "2s"
+		ctx.DNSRules = append(ctx.DNSRules, rule,
+			DNSRule{Action: "respond", MatchResponse: true, ResponseCode: "NOERROR"},
+			DNSRule{Action: "respond", MatchResponse: true, ResponseCode: "NXDOMAIN"},
+		)
+	}
 }
 
 func normalizeCIDR(raw string) string {

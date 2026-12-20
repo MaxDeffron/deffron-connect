@@ -35,8 +35,13 @@ func StartupSelfHeal(store *JournalStore, ourSingBoxBin string) HealReport {
 		actions = append(actions, fmt.Sprintf("Завершён зависший процесс sing-box (%d шт.)", killed))
 	}
 
+	var proxyErr error
 	if j.ProxyActive {
-		if changed, _ := DisableSystemProxy(store, false); changed {
+		var changed bool
+		changed, proxyErr = DisableSystemProxy(store, false)
+		if proxyErr != nil {
+			actions = append(actions, "Не удалось восстановить прокси macOS, журнал сохранён")
+		} else if changed {
 			actions = append(actions, "Восстановлен системный прокси macOS (networksetup)")
 		}
 	}
@@ -44,7 +49,9 @@ func StartupSelfHeal(store *JournalStore, ourSingBoxBin string) HealReport {
 	FlushDNSCache()
 	actions = append(actions, "Обновлён системный кэш DNS macOS (mDNSResponder)")
 
-	_ = store.Clear()
+	if proxyErr == nil {
+		_ = store.Clear()
+	}
 	return HealReport{
 		Triggered: true,
 		Actions:   actions,
@@ -58,7 +65,7 @@ func EmergencyReset(store *JournalStore, ourSingBoxBin string, dryRun bool) Heal
 	if dryRun {
 		actions = append(actions,
 			"[Dry-Run] Проверка и остановка дочернего процесса sing-box (освобождение интерфейса utun)",
-			"[Dry-Run] Отключение системного HTTP/HTTPS/SOCKS прокси во всех службах macOS (networksetup)",
+			"[Dry-Run] Восстановление изменённых клиентом настроек прокси macOS (networksetup)",
 			"[Dry-Run] Сброс системного DNS-кэша (dscacheutil -flushcache + killall -HUP mDNSResponder)",
 		)
 		return HealReport{Triggered: true, DryRun: true, Actions: actions}
@@ -75,15 +82,18 @@ func EmergencyReset(store *JournalStore, ourSingBoxBin string, dryRun bool) Heal
 		actions = append(actions, "Зависших процессов нашего ядра не обнаружено")
 	}
 
-	if changed, _ := DisableSystemProxy(store, true); changed {
-		actions = append(actions, "Системный прокси macOS отключён на сетевых интерфейсах")
+	changed, proxyErr := DisableSystemProxy(store, false)
+	if proxyErr != nil {
+		actions = append(actions, "Не удалось восстановить прокси macOS, журнал сохранён")
 	} else {
-		actions = append(actions, "Системный прокси уже был выключен")
+		if changed {
+			actions = append(actions, "Восстановлены настройки системного прокси macOS")
+		}
+		_ = store.Clear()
 	}
 
 	FlushDNSCache()
-	_ = store.Clear()
-	actions = append(actions, "Кэш DNS macOS (mDNSResponder) сброшен, журнал защиты очищен")
+	actions = append(actions, "Кэш DNS macOS (mDNSResponder) сброшен")
 
 	return HealReport{
 		Triggered: true,
@@ -101,41 +111,18 @@ func FlushDNSCache() {
 	_ = exec.Command("/usr/bin/killall", "-HUP", "mDNSResponder").Run()
 }
 
-// killOrphanedSingBox завершает ТОЛЬКО наш процесс sing-box по точному пути бинарника (не задевая чужие процессы).
+// A path alone may match another active process. A stale PID alone can be reused.
 func killOrphanedSingBox(exactPath string, recordedPID int) int {
-	if runtime.GOOS == "windows" || exactPath == "" {
+	if runtime.GOOS != "darwin" || !filepath.IsAbs(exactPath) || recordedPID <= 1 {
 		return 0
 	}
-	cleanTarget := filepath.Clean(exactPath)
-	out, err := exec.Command("/bin/ps", "-axo", "pid=,comm=").Output()
-	if err != nil {
+	out, err := exec.Command("/bin/ps", "-p", strconv.Itoa(recordedPID), "-o", "comm=").Output()
+	if err != nil || filepath.Clean(strings.TrimSpace(string(out))) != filepath.Clean(exactPath) {
 		return 0
 	}
-
-	killed := 0
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		pid, pErr := strconv.Atoi(fields[0])
-		if pErr != nil || pid <= 1 {
-			continue
-		}
-		comm := strings.Join(fields[1:], " ")
-		matched := filepath.Clean(comm) == cleanTarget || (recordedPID > 1 && pid == recordedPID && strings.HasSuffix(comm, "sing-box"))
-		if matched {
-			if p, findErr := os.FindProcess(pid); findErr == nil {
-				_ = p.Signal(os.Interrupt)
-				if p.Kill() == nil {
-					killed++
-				}
-			}
-		}
+	p, err := os.FindProcess(recordedPID)
+	if err != nil || p.Kill() != nil {
+		return 0
 	}
-	return killed
+	return 1
 }

@@ -1,5 +1,5 @@
 export const BRAND_CONFIG = { id: 'deffron', name: 'Deffron Connect' } as const;
-export const APP_VERSION = 'v1.2.0';
+export const APP_VERSION = 'v1.3.2';
 export const AUTHOR_URL = 'https://github.com/MaxDeffron';
 
 export function applyBrandToDocument(): void {

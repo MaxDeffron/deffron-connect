@@ -20,15 +20,23 @@ func (c *Controller) SelectNode(ctx context.Context, profileID, nodeTag string) 
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
+	prevProfileID, prevTag := c.store.Selection()
+	if profileID == "" {
+		profileID = prevProfileID
+	}
+	if nodeTag == "" {
+		nodeTag = prevTag
+	}
+	if profileID == prevProfileID && nodeTag == prevTag {
+		return nil
+	}
+	if err := c.store.SetSelection(profileID, nodeTag); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	connected := c.state == model.StateConnected && !c.shuttingDown
 	c.resetExitIPLocked()
 	c.mu.Unlock()
-
-	prevProfileID, prevTag := c.store.Selection()
-	if err := c.store.SetSelection(profileID, nodeTag); err != nil {
-		return err
-	}
 	if !connected {
 		return nil
 	}

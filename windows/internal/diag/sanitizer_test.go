@@ -84,7 +84,7 @@ func TestSanitizerRedactsAllSecretsAndPreservesStructure(t *testing.T) {
 	}
 
 	// При этом структура и публичные DNS должны сохраниться для отладки
-	mustKeep := []string{"8.8.8.8", "1.1.1.1", "myvpn-tun", "xtls-rprx-vision", "172.20.0.1/30"}
+	mustKeep := []string{"8.8.8.8", "1.1.1.1", "deffron-tun", "xtls-rprx-vision", "172.20.0.1/30"}
 	for _, keep := range mustKeep {
 		if !strings.Contains(bundle, keep) {
 			t.Errorf("В диагностике потеряно важное несекретное поле %q", keep)

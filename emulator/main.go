@@ -75,7 +75,7 @@ func run(args []string, out, stderr io.Writer) int {
 	zapret := filepath.Join(base, "bin", "zapret")
 	var inputs []input
 	if *suite != "" {
-		for _, name := range []string{"hybrid", "youtube", "direct-ru", "global"} {
+		for _, name := range []string{"hybrid", "youtube", "direct-ru", "global", "whitelist", "custom", "openvpn"} {
 			inputs = append(inputs, snapshot(name, filepath.Join(*suite, name)))
 		}
 	} else {
@@ -120,6 +120,9 @@ func run(args []string, out, stderr io.Writer) int {
 			}
 			eng := sim.Engine{Host: hostForCase, SingBox: snap.SingBox, Winws: snap.Winws}
 			flows := scenarios.BuildAuditSuite(scenarios.OptionsFromSnapshot(snap), client)
+			if f.name == "openvpn" {
+				flows = append(flows, scenarios.CorporateFlows()...)
+			}
 			if !*machine {
 				fmt.Fprintf(out, "\n[%s] sing-box check OK · DPI=%t · NIC=%d · filter=%d\n", f.name, item.DPI, item.PhysicalIndex, item.FilterIndex)
 				for _, s := range snap.Issues {

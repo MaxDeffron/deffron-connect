@@ -1,6 +1,7 @@
 package configgen
 
 import (
+	"errors"
 	"net/netip"
 	"net/url"
 	"strconv"
@@ -12,12 +13,11 @@ import (
 // applyLayer4Final завершает конвейер: защита WebRTC STUN для проксируемого трафика, обход LAN, FakeDNS и базовые DNS серверы.
 func applyLayer4Final(ctx *BuildContext, settings model.AppSettings) error {
 	// Базовые DNS-серверы: Remote DNS (через прокси-туннель по DoH) и Direct DNS (напрямую, по умолчанию 1.1.1.1)
-	remoteDNS, err := buildDNSServerEntry(TagDNSRemote, settings.RemoteDNS, TagProxySelect, true)
+	remoteDNS, err := buildDNSServerEntry(TagDNSRemote, settings.RemoteDNS, TagProxySelect)
 	if err != nil {
 		return err
 	}
-	directDNS, err := buildDNSServerEntry(TagDNSDirect, settings.DirectDNS, "", false)
-
+	directDNS, err := DirectDNSServer(settings.DirectDNS)
 	if err != nil {
 		return err
 	}
@@ -55,10 +55,17 @@ func applyLayer4Final(ctx *BuildContext, settings model.AppSettings) error {
 	return nil
 }
 
-func buildDNSServerEntry(tag, rawAddr, detour string, preferHTTPSForKnownIP bool) (map[string]any, error) {
+func DirectDNSServer(value string) (map[string]any, error) {
+	return buildDNSServerEntry(TagDNSDirect, value, "")
+}
+
+func buildDNSServerEntry(tag, rawAddr, detour string) (map[string]any, error) {
 	addr := strings.TrimSpace(rawAddr)
 	if addr == "" {
 		addr = "8.8.8.8"
+		if tag == TagDNSDirect {
+			addr = "1.1.1.1"
+		}
 	}
 	if addr == "local" {
 		return map[string]any{"type": "local", "tag": tag}, nil
@@ -68,7 +75,16 @@ func buildDNSServerEntry(tag, rawAddr, detour string, preferHTTPSForKnownIP bool
 	host := addr
 	if strings.Contains(addr, "://") {
 		u, err := url.Parse(addr)
-		if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return nil, ErrInvalidDNS
+		}
+		switch u.Scheme {
+		case "udp", "tcp", "tls", "quic":
+			if u.Path != "" && u.Path != "/" {
+				return nil, ErrInvalidDNS
+			}
+		case "https", "h3":
+		default:
 			return nil, ErrInvalidDNS
 		}
 		host = u.Hostname()
@@ -89,7 +105,7 @@ func buildDNSServerEntry(tag, rawAddr, detour string, preferHTTPSForKnownIP bool
 		}
 		host = ep.Addr().String()
 		entry["server_port"] = ep.Port()
-	} else if preferHTTPSForKnownIP && isDoHCapablePublicIP(addr) {
+	} else if isDoHCapablePublicIP(addr) {
 		entry["type"] = "https"
 	}
 	entry["server"] = host
@@ -100,9 +116,11 @@ func buildDNSServerEntry(tag, rawAddr, detour string, preferHTTPSForKnownIP bool
 		if strings.ContainsAny(host, ":/ ") {
 			return nil, ErrInvalidDNS
 		}
-		if tag != TagDNSDirect {
-			entry["domain_resolver"] = TagDNSDirect
+		if tag == TagDNSDirect {
+			// A bootstrap resolver cannot use itself to resolve its own name.
+			return nil, errors.New("Для прямого DNS укажите IP-адрес, URL с IP-адресом или local")
 		}
+		entry["domain_resolver"] = TagDNSDirect
 	}
 	return entry, nil
 }

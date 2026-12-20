@@ -33,11 +33,23 @@ function enqueueSettingsOp<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+export interface ComponentCheck {
+  group: 'core' | 'tun' | 'service' | 'dpi';
+  state: 'verified' | 'missing' | 'changed' | 'locked' | 'unreadable' | 'unsafe' | 'unverified' | 'optional';
+  file?: string;
+}
+
 export interface ConfigCheck {
-  result: 'ok' | 'empty' | 'missing' | 'dns' | 'ports' | 'generation' | 'checker';
+  result: 'ok' | 'empty' | 'missing' | 'dns' | 'ports' | 'generation' | 'checker' | 'integrity';
   routes: number;
   dns: number;
 }
+
+export type SettingsPatch = Partial<Omit<AppSettings, 'dpi' | 'openvpn' | 'failover'>> & {
+  failover?: Partial<AppSettings['failover']>;
+  dpi?: Partial<AppSettings['dpi']>;
+  openvpn?: Partial<AppSettings['openvpn']>;
+};
 
 export const api = {
   getStatus: () => reqJSON<RuntimeStatus>('/api/status'),
@@ -86,7 +98,7 @@ export const api = {
   disconnect: () => reqJSON<RuntimeStatus>('/api/disconnect', { method: 'POST' }),
 
   getSettings: () => reqJSON<AppSettings>('/api/settings'),
-  saveSettings: (settings: AppSettings) =>
+  saveSettings: (settings: SettingsPatch) =>
     enqueueSettingsOp(() =>
       reqJSON<AppSettings>('/api/settings', {
         method: 'POST',
@@ -113,7 +125,8 @@ export const api = {
       body: JSON.stringify({ dry_run: dryRun }),
     }),
 
-  getDebugBundle: () => reqJSON<{ bundle: string }>('/api/debug-bundle'),
+  checkComponents: () => reqJSON<ComponentCheck[]>('/api/components'),
+  getDebugBundle: () => reqJSON<{ bundle: string }>(`/api/debug-bundle?lang=${getLocale()}`),
   checkConfig: () => reqJSON<ConfigCheck>('/api/check-config', { method: 'POST' }),
 
   scanSystemApps: () => reqJSON<{ apps: DiscoveredApp[] }>('/api/perapp/scan'),

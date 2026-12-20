@@ -16,11 +16,13 @@ func applyLayer0System(ctx *BuildContext, settings model.AppSettings) {
 	// must reach the selector before the client's own loop-prevention rule,
 	// even if the default for other apps is direct. Never override TUN here.
 	ctx.RouteRules = append(ctx.RouteRules, RouteRule{
-		Inbound:  []string{"mixed-in"},
-		Domain:   ExitIPHosts(),
-		Port:     []uint16{443},
-		Action:   "route",
-		Outbound: TagProxySelect,
+		// Browsers can share mixed-in and must retain their own per-app route.
+		ProcessName: []string{"myvpn", "MyVPN"},
+		Inbound:     []string{"mixed-in"},
+		Domain:      ExitIPHosts(),
+		Port:        []uint16{443},
+		Action:      "route",
+		Outbound:    TagProxySelect,
 	})
 
 	loopProcesses := []string{

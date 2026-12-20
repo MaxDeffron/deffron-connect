@@ -7,16 +7,18 @@ import { IconFolder, IconPlus, IconTrash } from './Icons';
 interface Props {
   settings: AppSettings;
   onRefreshAll: () => Promise<void>;
+  onGoApps: () => void;
   onNotify: (msg: string) => void;
 }
 
-export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) => {
+export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify, onGoApps }) => {
   const { t } = useI18n();
   const [subTab, setSubTab] = useState<'connections' | 'logs'>('connections');
   const [connections, setConnections] = useState<LiveConnection[]>([]);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [filter, setFilter] = useState('');
   const [logLevel, setLogLevel] = useState<'all' | 'error' | 'warn' | 'info'>('all');
+  const [saving, setSaving] = useState(false);
   const [paused, setPaused] = useState(false);
 
   useEffect(() => {
@@ -54,10 +56,9 @@ export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNoti
       return;
     }
     try {
+      setSaving(true);
       await api.saveSettings({
-        ...settings,
         openvpn: {
-          ...settings.openvpn,
           enabled: true,
           custom_domains: [...existing, clean],
         },
@@ -66,6 +67,8 @@ export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNoti
       onNotify(t('Домен {domain} направлен через OpenVPN', { domain: clean }));
     } catch (e: any) {
       onNotify(t('Не удалось сохранить настройки: {error}', { error: e.message }));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -103,24 +106,28 @@ export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNoti
       name: label,
       value,
     };
-    const nextMode = settings.per_app.mode === 'global' ? 'blacklist' : settings.per_app.mode;
+    const { mode } = settings.per_app;
     try {
+      setSaving(true);
       await api.saveSettings({
-        ...settings,
         per_app: {
           ...settings.per_app,
-          mode: nextMode,
+          ...(mode === 'global' ? { active_preset_id: '' } : {}),
           targets: [...existing, rule],
         },
       });
       await onRefreshAll();
       onNotify(
-        nextMode === 'whitelist'
+        mode === 'global'
+          ? t('Добавлено «{name}». Выберите режим в разделе «Приложения», чтобы включить список.', { name: label })
+          : mode === 'whitelist'
           ? t('«{label}» добавлено в список VPN', { label })
           : t('«{label}» добавлено в исключения VPN', { label })
       );
     } catch (e: any) {
       onNotify(t('Не удалось сохранить настройки: {error}', { error: e.message }));
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -131,7 +138,7 @@ export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNoti
       (c.process || '').toLowerCase().includes(q) ||
       (c.host || '').toLowerCase().includes(q) ||
       (c.dest_ip || '').toLowerCase().includes(q) ||
-      (c.chains.join(' ') || '').toLowerCase().includes(q)
+      (c.chains?.join(' ') || '').toLowerCase().includes(q)
     );
   });
 
@@ -206,6 +213,13 @@ export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNoti
         </div>
       </div>
 
+      {subTab === 'connections' && connections.length > 0 && (
+        <div className="between text-sub">
+          <span>{settings.per_app.mode === 'global' ? t('Список приложений не действует')
+            : settings.per_app.mode === 'whitelist' ? t('Только выбранные в VPN') : t('Выбранные мимо VPN')}</span>
+          <button className="btn btn-sm" onClick={onGoApps}>{t('Приложения')}</button>
+        </div>
+      )}
       {subTab === 'connections' ? (
         <div className="table-container">
           <table>
@@ -253,6 +267,7 @@ export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNoti
                           {(c.process_path || c.process) && (
                             <button
                               className="btn btn-sm"
+                              disabled={saving}
                               title={t('Добавить процесс в список приложений')}
                               onClick={() => handleAddAppFromConn(c, false)}
                             >
@@ -263,6 +278,7 @@ export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNoti
                           {c.process_path && (
                             <button
                               className="btn btn-sm"
+                              disabled={saving}
                               title={t('Добавить корневую папку приложения')}
                               onClick={() => handleAddAppFromConn(c, true)}
                             >
@@ -273,6 +289,7 @@ export const ConnectionsTab: React.FC<Props> = ({ settings, onRefreshAll, onNoti
                           {c.host && (
                             <button
                               className="btn btn-sm"
+                              disabled={saving}
                               title={t('Направить домен через OpenVPN')}
                               onClick={() => handleRouteHostToOpenVPN(c.host)}
                             >

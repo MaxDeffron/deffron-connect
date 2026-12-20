@@ -72,7 +72,6 @@ func findSingBoxForCheck() string {
 	if runtime.GOOS == "windows" {
 		candidates = append(candidates,
 			filepath.Join("..", "..", "bin", "sing-box.exe"),
-			filepath.Join("..", "..", "..", "my-vpn", "bin", "sing-box.exe"),
 		)
 	}
 	for _, c := range candidates {

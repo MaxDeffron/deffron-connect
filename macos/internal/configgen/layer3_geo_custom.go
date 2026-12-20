@@ -7,23 +7,20 @@ import (
 	"myvpn/internal/rulescatalog"
 )
 
-// applyLayer3GeoAndCustom добавляет пользовательские правила и переключаемое прямое правило для .ru / РФ / Яндекса
-// с поддержкой поштучного включения/отключения любого встроенного домена или подсети через RuleOverrides.
-func applyLayer3GeoAndCustom(ctx *BuildContext, settings model.AppSettings) {
-	ov := settings.RuleOverrides
-
-	// 1. Пользовательские правила (приоритет выше авто-правила .ru)
-	for _, r := range settings.CustomRules {
-		if !r.Enabled {
-			continue
+// Emit explicit rejections before allows, keeping the same DNS and route
+// order. A broad app exclusion must not turn a block into a direct route.
+func applyExplicitRules(ctx *BuildContext, settings model.AppSettings) {
+	for _, block := range []bool{true, false} {
+		for _, rule := range settings.CustomRules {
+			if !rule.Enabled || (rule.Outbound == "block") != block {
+				continue
+			}
+			if value := strings.TrimSpace(rule.Value); value != "" {
+				applySingleCustomRule(ctx, rule.Match, value, rule.Outbound, dnsStrategy(settings.DomainStrategy))
+			}
 		}
-		val := strings.TrimSpace(r.Value)
-		if val == "" {
-			continue
-		}
-		applySingleCustomRule(ctx, r.Match, val, r.Outbound, string(settings.DomainStrategy))
 	}
-
+	ov := settings.RuleOverrides
 	// 1.5. Защита зарубежных ИИ / кодексов от .ru-пингов и регионального детекта при включённом DirectRu
 	if settings.DirectRu && settings.BlockForeignRuMirrors {
 		aiBlocked := rulescatalog.EffectiveList(rulescatalog.GroupAIRuBlock, rulescatalog.BuiltinForeignAISquatterRu, ov)
@@ -52,7 +49,10 @@ func applyLayer3GeoAndCustom(ctx *BuildContext, settings model.AppSettings) {
 			})
 		}
 	}
+}
 
+func applyRegionalRules(ctx *BuildContext, settings model.AppSettings) {
+	ov := settings.RuleOverrides
 	// 2. Тумблер «Прямое подключение для .ru / РФ»:
 	// Используем отдельный российский DNS-резолвер (77.88.8.8 напрямую) и строго ipv4_only (если пользователь не выбрал IPv6),
 	// чтобы браузеры никогда не получали AAAA/HTTPS-ipv6hint записи (2a02:6b8::) для прямого выхода на IPv4-only провайдерах РФ.
@@ -144,9 +144,6 @@ func applySingleCustomRule(ctx *BuildContext, matchType, value, target, strategy
 		dnsAction, dnsServer = "route", TagDNSRemote
 	}
 
-	if strategy == string(model.StrategyAsIs) {
-		strategy = ""
-	}
 	switch matchType {
 	case "domain":
 		ctx.DNSRules = append(ctx.DNSRules, DNSRule{

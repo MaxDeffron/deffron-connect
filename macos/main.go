@@ -21,7 +21,7 @@ import (
 //go:embed all:frontend/dist
 var embeddedDist embed.FS
 
-var appVersion = "1.2.0"
+var appVersion = "1.2.1"
 
 func windowBrand() (string, *options.RGBA) {
 	return "Deffron Connect", &options.RGBA{R: 16, G: 17, B: 20, A: 255}

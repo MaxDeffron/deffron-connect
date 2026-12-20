@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
+	"myvpn/internal/testkit"
 )
 
 // Only for offline validation. Key fields encode repeated test bytes.
@@ -88,11 +90,7 @@ func launchTestCore(ctx context.Context, run func() error) error {
 
 func validateWithSingBoxBinary(t *testing.T, configBytes []byte) {
 	t.Helper()
-	binPath := filepath.Join("..", "..", "bin", "sing-box.exe")
-	if _, err := os.Stat(binPath); err != nil {
-		t.Skipf("sing-box.exe не найден по пути %s: %v", binPath, err)
-	}
-
+	binPath := filepath.Join(testkit.Runtime(t, integrity.Core), "sing-box.exe")
 	tmpFile := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(tmpFile, configBytes, 0o600); err != nil {
 		t.Fatalf("не удалось записать временный конфиг: %v", err)

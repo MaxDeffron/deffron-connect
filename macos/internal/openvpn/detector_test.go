@@ -44,7 +44,7 @@ resolver #3
   domain   : local
   options  : mdns
 `
-	dnsByIf, sfxByIf, scopedDomains, scopedDNS := ParseDarwinScutilDNS(sampleScutil)
+	dns := ParseDarwinScutilDNS(sampleScutil, nil)["utun4"]
 
 	settings := model.DefaultSettings()
 	settings.OpenVPN.Enabled = true
@@ -69,18 +69,19 @@ resolver #3
 		},
 		{
 			// Корпоративный OpenVPN Connect на macOS (utun4)
-			FriendlyName: "utun4",
-			IfIndex:      18,
-			OperUp:       true,
-			PointToPoint: true,
-			IPv4Prefixes: []string{"10.99.0.2/32"},
-			RoutesCIDR:   utun4Routes,
-			DNSServers:   dnsByIf["utun4"],
-			DNSSuffixes:  sfxByIf["utun4"],
+			FriendlyName:    "utun4",
+			IfIndex:         18,
+			OperUp:          true,
+			PointToPoint:    true,
+			IPv4Prefixes:    []string{"10.99.0.2/32"},
+			RoutesCIDR:      utun4Routes,
+			DNSServers:      dns.Servers,
+			DNSSuffixes:     dns.Suffixes,
+			DomainResolvers: dns.DomainResolvers,
 		},
 	}
 
-	st := AnalyzeAdapters(mockAdapters, scopedDomains, scopedDNS, settings)
+	st := AnalyzeAdapters(mockAdapters, settings)
 	if !st.AdapterUp {
 		t.Fatal("ожидалось обнаружение корпоративного OpenVPN на utun4")
 	}

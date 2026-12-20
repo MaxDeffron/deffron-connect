@@ -9,6 +9,10 @@ import (
 )
 
 func (c *Controller) BuildDebugBundle(ctx context.Context) string {
+	return c.buildDebugBundle(ctx, false)
+}
+
+func (c *Controller) buildDebugBundle(ctx context.Context, english bool) string {
 	settings := c.store.GetSettings()
 	// Для отчёта достаточно последнего снимка. Не перезапускаем монитор OpenVPN.
 	var ovpnState *configgen.OpenVPNRuntimeState
@@ -21,6 +25,7 @@ func (c *Controller) BuildDebugBundle(ctx context.Context) string {
 	}
 	cfgBytes, err := c.buildConfigBytesFromState(settings, ovpnState)
 	return diag.BuildSafeDebugBundle(diag.BundleInput{
+		English:    english,
 		Status:     c.Status(ctx),
 		Settings:   settings,
 		ConfigJSON: cfgBytes,

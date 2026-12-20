@@ -2,11 +2,11 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net"
+	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"myvpn/internal/dpi"
 	"myvpn/internal/model"
@@ -27,10 +27,76 @@ func (c *Controller) ListDPIPresets() []model.DPIPresetInfo {
 	return list
 }
 
-// StartDPI запускает (или перезапускает с новой стратегией) модуль обхода DPI через MyVPNService или права админа.
+// StartDPI and StopDPI each own opMu for the entire change. Reapplying a
+// running strategy during a settings edit must not start a second reconnect.
 func (c *Controller) StartDPI(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	c.mu.Lock()
+	stopping := c.shuttingDown
+	c.mu.Unlock()
+	if stopping {
+		return fmt.Errorf("приложение завершает работу")
+	}
 	settings := c.store.GetSettings()
-	spec := c.buildDPILaunchSpec(settings)
+	if err := c.launchDPI(ctx, settings); err != nil {
+		return err
+	}
+	if settings.DryRunMode {
+		return nil
+	}
+	if err := c.setDPIEnabledLocked(true); err != nil {
+		return errors.Join(err, c.stopDPILocked(ctx))
+	}
+	if c.isConnected() {
+		return c.connectLocked(ctx)
+	}
+	return nil
+}
+
+func (c *Controller) StopDPI(ctx context.Context) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	enabled := c.store.GetSettings().DPI.Enabled
+	if err := c.stopDPILocked(ctx); err != nil {
+		return err
+	}
+	if enabled && c.isConnected() {
+		return c.connectLocked(ctx)
+	}
+	return nil
+}
+
+func (c *Controller) setDPIEnabledLocked(enabled bool) error {
+	settings := c.store.GetSettings()
+	if settings.DPI.Enabled == enabled {
+		return nil
+	}
+	settings.DPI.Enabled = enabled
+	return c.store.UpdateSettings(settings)
+}
+
+func (c *Controller) ownsDPI() bool {
+	c.mu.Lock()
+	viaService := c.usingServiceDPI
+	c.mu.Unlock()
+	return viaService || c.localDPI.Status().Running
+}
+
+func (c *Controller) launchDPILocked(ctx context.Context, settings model.AppSettings) error {
+	// Catch an incomplete portable kit before DNS lookups or a UAC prompt.
+	release, err := dpi.HoldKit(c.zapretDir(), settings.DPI.Preset)
+	if err != nil {
+		return err
+	}
+	release()
+	spec, err := c.buildDPILaunchSpec(ctx, settings)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// В режиме Dry-Run проверяем генерацию аргументов и списков без загрузки драйвера WinDivert
 	if settings.DryRunMode {
@@ -45,99 +111,71 @@ func (c *Controller) StartDPI(ctx context.Context) error {
 	var usedSvc bool
 	if !service.IsCurrentProcessAdmin() {
 		if err := c.svcClient.EnsureReady(ctx, c.serviceExe, settings.ServiceAutostart); err != nil {
-			return fmt.Errorf("для загрузки драйвера DPI (WinDivert) нужна служба MyVPNService или права Админа: %w", err)
+			return fmt.Errorf("для загрузки драйвера DPI (WinDivert) нужна служба DeffronConnectService или права Админа: %w", err)
 		}
+		c.usedService = true
 		if _, err := c.svcClient.StartDPI(ctx, spec); err != nil {
-			// Если установлена старая версия службы без маршрута /v1/dpi/start — обновляем её 1 раз
-			if strings.Contains(err.Error(), "404") {
-				instCmd := "install"
-				if settings.ServiceAutostart {
-					instCmd = "install-auto"
-				}
-				if instErr := service.RunElevatedServiceCommand(c.serviceExe, instCmd); instErr == nil {
-					_, err = c.svcClient.StartDPI(ctx, spec)
-				}
-			}
-			if err != nil {
-				return err
-			}
+			return err
 		}
 		usedSvc = true
 	} else {
 		if _, err := c.localDPI.Start(spec); err != nil {
 			return err
 		}
-		j, _ := c.journal.Load()
+		j, err := c.journal.Load()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(err, c.localDPI.Stop())
+		}
 		if j == nil {
 			j = &netguard.GuardJournal{}
 		}
 		j.DPIActive = true
 		j.WinwsExePath = filepath.Join(c.zapretDir(), "bin", "winws.exe")
-		_ = c.journal.Save(j)
+		if err := c.journal.Save(j); err != nil {
+			return errors.Join(err, c.localDPI.Stop())
+		}
 	}
-
-	settings.DPI.Enabled = true
-	_ = c.store.UpdateSettings(settings)
 
 	c.mu.Lock()
 	c.usingServiceDPI = usedSvc
-	isConnected := c.state == model.StateConnected
 	c.mu.Unlock()
-
-	if isConnected {
-		_ = c.Connect(ctx)
-	}
 	return nil
 }
 
-// StopDPI останавливает winws.exe и полностью выгружает драйвер WinDivert из ядра Windows.
-func (c *Controller) StopDPI(ctx context.Context) error {
+// Only stop the runner we started. The service and its drivers may be shared.
+func (c *Controller) stopDPILocked(ctx context.Context) error {
 	c.mu.Lock()
 	wasSvc := c.usingServiceDPI
-	c.usingServiceDPI = false
-	isConnected := c.state == model.StateConnected
 	c.mu.Unlock()
-
-	if wasSvc || service.QueryOSServiceStatus().Running {
-		_ = c.svcClient.StopDPI(ctx)
-	}
-	_ = c.localDPI.Stop()
-	if j, err := c.journal.Load(); err == nil && j != nil {
-		j.DPIActive = false
-		if !j.ProxyActive && !j.TunActive {
-			_ = c.journal.Clear()
+	var journalErr error
+	if wasSvc {
+		if err := c.svcClient.StopDPI(ctx); err != nil && !errors.Is(err, service.ErrServiceStopped) {
+			return err
+		}
+		c.mu.Lock()
+		c.usingServiceDPI = false
+		c.mu.Unlock()
+	} else if c.localDPI.Status().Running {
+		if err := c.localDPI.Stop(); err != nil {
+			return err
+		}
+		if j, err := c.journal.Load(); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				journalErr = err
+			}
 		} else {
-			_ = c.journal.Save(j)
+			j.DPIActive = false
+			if !j.ProxyActive && !j.TunActive {
+				journalErr = c.journal.Clear()
+			} else {
+				journalErr = c.journal.Save(j)
+			}
 		}
 	}
-
-	settings := c.store.GetSettings()
-	if settings.DPI.Enabled {
-		settings.DPI.Enabled = false
-		_ = c.store.UpdateSettings(settings)
-		if isConnected {
-			_ = c.Connect(ctx)
-		}
-	}
-	return nil
+	return errors.Join(journalErr, c.setDPIEnabledLocked(false))
 }
 
-// currentDPIStatus возвращает актуальное состояние модуля DPI (локального или в службе).
-func (c *Controller) currentDPIStatus(ctx context.Context, svcRunning bool) model.DPILiveInfo {
-	c.mu.Lock()
-	useSvc := c.usingServiceDPI
-	c.mu.Unlock()
-
-	if useSvc || svcRunning {
-		if ds, err := c.svcClient.Status(ctx); err == nil && (ds.DPI.Running || useSvc) {
-			ds.DPI.Available = c.localDPI.IsAvailable()
-			return ds.DPI
-		}
-	}
-	return c.localDPI.Status()
-}
-
-func (c *Controller) buildDPILaunchSpec(settings model.AppSettings) dpi.LaunchSpec {
+func (c *Controller) buildDPILaunchSpec(ctx context.Context, settings model.AppSettings) (dpi.LaunchSpec, error) {
 	preset := strings.TrimSpace(settings.DPI.Preset)
 	if preset == "" {
 		preset = "general"
@@ -153,7 +191,13 @@ func (c *Controller) buildDPILaunchSpec(settings model.AppSettings) dpi.LaunchSp
 
 	var excludeIPs []string
 	if !settings.DPI.ApplyToVPNServers {
-		excludeIPs = c.collectActiveVPNServerIPs()
+		if prof, _ := c.store.ActiveProfile(); prof != nil {
+			var err error
+			excludeIPs, err = serverExclusions(ctx, prof.Nodes, settings.DirectDNS, settings.DryRunMode)
+			if err != nil {
+				return dpi.LaunchSpec{}, err
+			}
+		}
 	}
 
 	return dpi.LaunchSpec{
@@ -170,41 +214,5 @@ func (c *Controller) buildDPILaunchSpec(settings model.AppSettings) dpi.LaunchSp
 		EnableWeb:            settings.DPI.EnableWeb,
 		AutoFixFoolingTS:     settings.DPI.AutoFixFoolingTS,
 		RuleOverrides:        settings.RuleOverrides,
-	}
-}
-
-func (c *Controller) collectActiveVPNServerIPs() []string {
-	prof, _ := c.store.ActiveProfile()
-	if prof == nil {
-		return nil
-	}
-	seenHost := map[string]bool{}
-	var ips []string
-	for _, n := range prof.Nodes {
-		h := strings.TrimSpace(n.Server)
-		if h == "" || seenHost[h] {
-			continue
-		}
-		seenHost[h] = true
-		if parsed := net.ParseIP(h); parsed != nil {
-			if ip4 := parsed.To4(); ip4 != nil {
-				ips = append(ips, ip4.String())
-			}
-			continue
-		}
-		// Быстрый неблокирующий резолв с коротким таймаутом для доменных VPN-серверов (до первых 10 уникальных хостов)
-		if len(seenHost) <= 10 {
-			rctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-			addrs, err := net.DefaultResolver.LookupIP(rctx, "ip4", h)
-			cancel()
-			if err == nil {
-				for _, a := range addrs {
-					if ip4 := a.To4(); ip4 != nil {
-						ips = append(ips, ip4.String())
-					}
-				}
-			}
-		}
-	}
-	return ips
+	}, nil
 }

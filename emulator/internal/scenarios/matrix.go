@@ -52,7 +52,33 @@ func BuildAuditSuite(opts SuiteOptions, client string) []sim.FlowRequest {
 	app.Domain = "ipwho.is"
 	app.MixedInbound = ""
 	app.PreResolved = true
-	return append(flows, app)
+	flows = append(flows, app)
+	if opts.state != nil {
+		// Browser requests share the listener but must not inherit dashboard routing.
+		for _, host := range []string{"ipwho.is", "api.ipify.org", "ident.me"} {
+			browser := sim.FlowRequest{Name: "Firefox (mixed-in) -> " + host, ProcessName: "firefox.exe", ProcessPath: firefoxPath, Domain: host, DestPort: 443, Network: "tcp", L7Proto: "tls", MixedInbound: "mixed-in", DestIPv4: "203.0.113.41"}
+			opts.applyExpectations(&browser)
+			browser.ExpectDNS = ""
+			flows = append(flows, browser)
+		}
+		if opts.FirefoxDirect {
+			// Force an already-resolved domain through the route rules too.
+			cached := sim.FlowRequest{Name: "Firefox cached -> Discord", ProcessName: "firefox.exe", ProcessPath: firefoxPath, Domain: "discord.com", DestPort: 443, Network: "tcp", L7Proto: "tls", DestIPv4: "162.159.135.232", PreResolved: true}
+			opts.applyExpectations(&cached)
+			cached.ExpectDNS = ""
+			flows = append(flows, cached)
+		}
+	}
+	return flows
+}
+
+// CorporateFlows is used only with the synthetic OpenVPN snapshot.
+func CorporateFlows() []sim.FlowRequest {
+	return []sim.FlowRequest{
+		{Name: "OpenVPN corporate address", Domain: "portal.corp.test", DestIPv4: "192.0.2.70", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "dns-ovpn", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
+		{Name: "OpenVPN short name", Domain: "intranet", DestIPv4: "192.0.2.71", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "dns-ovpn", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
+		{Name: "OpenVPN gateway", DestIPv4: "192.0.2.40", Network: "tcp", DestPort: 443, L7Proto: "tls", PreResolved: true, ExpectPath: "direct", ExpectZeroDPI: true},
+	}
 }
 
 // BuildUserHybridSuite строит синтетические сетевые потоки для проверки правил:
@@ -275,6 +301,11 @@ func EvaluateVerdict(tr sim.FlowTrace) (passed bool, reason string) {
 		}
 		return true, fmt.Sprintf("OK -> VPN (%s), DPI не вмешивался", tr.SingBoxOutbound)
 
+	case "direct-ovpn":
+		if !tr.DeliveredOK || tr.SingBoxOutbound != "direct-ovpn" {
+			return false, "expected the corporate adapter"
+		}
+		return true, "OK -> OpenVPN"
 	case "direct":
 		if !tr.DeliveredOK || tr.SingBoxOutbound != "direct" {
 			return false, fmt.Sprintf("ожидался прямой выход direct, получено outbound=%s delivered=%v", tr.SingBoxOutbound, tr.DeliveredOK)

@@ -22,7 +22,7 @@ type HostEnv struct {
 }
 
 // DefaultUserPCTopology задаёт тестовую топологию:
-// физическая карта с роутером + виртуальный адаптер OpenVPN с MAC-адресом + виртуальный Wintun myvpn-tun.
+// физическая карта с роутером + виртуальный адаптер OpenVPN с MAC-адресом + виртуальный Wintun deffron-tun.
 func DefaultUserPCTopology() HostEnv {
 	return HostEnv{
 		NICs: []NIC{
@@ -46,7 +46,7 @@ func DefaultUserPCTopology() HostEnv {
 			},
 			{
 				IfIdx:          42,
-				Name:           "myvpn-tun",
+				Name:           "deffron-tun",
 				HasPhysicalMAC: false,
 				IPv4:           "172.20.0.1",
 				HasIPv6:        true,
@@ -118,7 +118,7 @@ type FlowTrace struct {
 	SingBoxRuleMatch   string
 	SingBoxOutbound    string // "proxy-select" | "direct" | "reject"
 	EgressIfIdx        int
-	TunCapturedByDPI   bool // КРИТИЧНЫЙ БАГ: WinDivert перехватил пакет внутри виртуального myvpn-tun!
+	TunCapturedByDPI   bool // КРИТИЧНЫЙ БАГ: WinDivert перехватил пакет внутри виртуального deffron-tun!
 	PhysicalMatchedDPI bool
 	DPIProfileMatched  int // Номер сработавшего профиля --new (0 = не сработал)
 	DPIDesyncMode      string

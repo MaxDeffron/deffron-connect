@@ -8,9 +8,11 @@ import (
 	"os"
 )
 
+const desktopVersion = "1.3.2"
+
 const winAppManifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity type="win32" name="VPN.Desktop.Client" version="1.2.0.0" processorArchitecture="amd64"/>
+  <assemblyIdentity type="win32" name="VPN.Desktop.Client" version="` + desktopVersion + `.0" processorArchitecture="amd64"/>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
@@ -100,21 +102,23 @@ func parseICO(b []byte) ([]icoFrame, []byte, error) {
 
 func buildAMD64COFF(frames []icoFrame, grpBlob, manifestBlob []byte) []byte {
 	nIcons := len(frames)
-	totalLeaves := nIcons + 2 // N кадров RT_ICON + 1 RT_GROUP_ICON (ID=3) + 1 RT_MANIFEST (ID=1)
+	totalLeaves := nIcons + 3 // Icons, group icon, version information and application manifest.
 
 	const (
 		highDirBit = uint32(0x80000000)
 		rtIcon     = uint32(3)
 		rtGrpIcon  = uint32(14)
+		rtVersion  = uint32(16)
 		rtManifest = uint32(24)
 		langEnUS   = uint32(0x0409)
 	)
 
 	// Вычисляем смещения узлов внутри секции .rsrc
-	offRoot := uint32(0)                                   // 16 + 3*8 = 40 байт
-	offSubIcons := offRoot + 16 + 3*8                      // 16 + N*8 байт
-	offSubGrp := offSubIcons + 16 + uint32(nIcons*8)       // 16 + 1*8 = 24 байта
-	offSubMan := offSubGrp + 24                            // 16 + 1*8 = 24 байта
+	offRoot := uint32(0)                             // 16 + 4*8 = 48 байт
+	offSubIcons := offRoot + 16 + 4*8                // 16 + N*8 байт
+	offSubGrp := offSubIcons + 16 + uint32(nIcons*8) // 16 + 1*8 = 24 байта
+	offSubVer := offSubGrp + 24
+	offSubMan := offSubVer + 24                            // 16 + 1*8 = 24 байта
 	offLangBase := offSubMan + 24                          // totalLeaves * 24 байта
 	offDataEntries := offLangBase + uint32(totalLeaves*24) // totalLeaves * 16 байт
 	offPayloads := align8(offDataEntries + uint32(totalLeaves*16))
@@ -123,7 +127,7 @@ func buildAMD64COFF(frames []icoFrame, grpBlob, manifestBlob []byte) []byte {
 	for _, f := range frames {
 		payloads = append(payloads, f.rawBytes)
 	}
-	payloads = append(payloads, grpBlob, manifestBlob)
+	payloads = append(payloads, grpBlob, versionInfo(), manifestBlob)
 
 	payloadOffsets := make([]uint32, totalLeaves)
 	curPayOff := offPayloads
@@ -146,12 +150,13 @@ func buildAMD64COFF(frames []icoFrame, grpBlob, manifestBlob []byte) []byte {
 	}
 
 	// Level 1: Root
-	writeDirHeader(offRoot, 3)
+	writeDirHeader(offRoot, 4)
 	writeDirEntry(offRoot+16+0*8, rtIcon, offSubIcons, true)
 	writeDirEntry(offRoot+16+1*8, rtGrpIcon, offSubGrp, true)
-	writeDirEntry(offRoot+16+2*8, rtManifest, offSubMan, true)
+	writeDirEntry(offRoot+16+2*8, rtVersion, offSubVer, true)
+	writeDirEntry(offRoot+16+3*8, rtManifest, offSubMan, true)
 
-	// Level 2: RT_ICON (ID 1..N), RT_GROUP_ICON (ID 3), RT_MANIFEST (ID 1)
+	// Level 2: RT_ICON (ID 1..N), RT_GROUP_ICON (ID 3), RT_VERSION and RT_MANIFEST (ID 1)
 	writeDirHeader(offSubIcons, uint16(nIcons))
 	for i := 0; i < nIcons; i++ {
 		writeDirEntry(offSubIcons+16+uint32(i*8), uint32(i+1), offLangBase+uint32(i*24), true)
@@ -159,8 +164,10 @@ func buildAMD64COFF(frames []icoFrame, grpBlob, manifestBlob []byte) []byte {
 	writeDirHeader(offSubGrp, 1)
 	writeDirEntry(offSubGrp+16, 3, offLangBase+uint32(nIcons*24), true) // ID=3 для Wails v2 и Explorer
 
+	writeDirHeader(offSubVer, 1)
+	writeDirEntry(offSubVer+16, 1, offLangBase+uint32((nIcons+1)*24), true)
 	writeDirHeader(offSubMan, 1)
-	writeDirEntry(offSubMan+16, 1, offLangBase+uint32((nIcons+1)*24), true)
+	writeDirEntry(offSubMan+16, 1, offLangBase+uint32((nIcons+2)*24), true)
 
 	// Level 3 (Language) + Data Entries + Relocations + Payloads
 	type coffReloc struct {

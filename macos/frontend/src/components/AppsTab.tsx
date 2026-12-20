@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { presetLabel } from '../locales/routing';
 import { useI18n } from '../i18n';
 import { api } from '../api/client';
@@ -18,11 +18,7 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
   const [nameDraft, setNameDraft] = useState<string | null>(null);
   const [creatingNew, setCreatingNew] = useState(false);
   const [icons, setIcons] = useState<Record<string, string>>({});
-
-  const latestSettingsRef = useRef(settings);
-  useEffect(() => {
-    latestSettingsRef.current = settings;
-  }, [settings]);
+  const [saving, setSaving] = useState(false);
 
   const perApp = settings.per_app;
   const targets = perApp.targets || [];
@@ -45,56 +41,37 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
       .catch(() => {});
   }, [targets]);
 
-  const syncPresetsList = (
-    list: PerAppPreset[],
-    activeId: string | undefined,
-    nextMode: PerAppMode,
-    nextTargets: AppTargetRule[]
-  ): PerAppPreset[] => {
-    if (!activeId) return list;
-    return list.map((p) =>
-      p.id === activeId
-        ? {
-            ...p,
-            mode: nextMode === 'global' ? p.mode : nextMode,
-            targets: nextTargets.map((t) => ({ ...t })),
-          }
-        : p
-    );
-  };
-
-  const savePerApp = async (nextPerApp: AppSettings['per_app'], msg?: string) => {
+  const savePerApp = async (next: AppSettings['per_app'], msg?: string) => {
+    if (saving) return;
+    setSaving(true);
     try {
-      const synced: AppSettings['per_app'] = {
-        ...nextPerApp,
-        presets: syncPresetsList(
-          nextPerApp.presets || [],
-          nextPerApp.active_preset_id,
-          nextPerApp.mode,
-          nextPerApp.targets || []
-        ),
-      };
-      const nextSettings: AppSettings = { ...latestSettingsRef.current, per_app: synced };
-      latestSettingsRef.current = nextSettings;
-      await api.saveSettings(nextSettings);
+      // The store synchronizes the active preset. Edits to an inactive list stay separate.
+      if (next.mode === 'global' && next.targets !== perApp.targets) next = { ...next, active_preset_id: '' };
+      await api.saveSettings({ per_app: next });
       await onRefreshAll();
       if (msg) onNotify(msg);
     } catch (e: any) {
-      latestSettingsRef.current = settings;
       onNotify(t('Ошибка сохранения: {error}', { error: e.message }));
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleModeChange = (mode: PerAppMode) => {
-    const curPerApp = latestSettingsRef.current.per_app;
-    savePerApp({ ...curPerApp, mode });
+    if (perApp.mode === mode) return;
+    // Never autosave an Include preset as an Exclude preset (or vice versa).
+    if (mode !== 'global' && activePreset && activePreset.mode !== mode) {
+      savePerApp(
+        { ...perApp, active_preset_id: '', mode, targets: [] },
+        t('Пресет «{name}» сохранён. Для другого режима открыт пустой список.', { name: activeLabel })
+      );
+      return;
+    }
+    savePerApp({ ...perApp, mode });
   };
 
   const handleAddDiscovered = (app: DiscoveredApp) => {
-    const curPerApp = latestSettingsRef.current.per_app;
-    const curTargets = curPerApp.targets || [];
-    const exists = curTargets.some((t) => t.value.toLowerCase() === app.value.toLowerCase());
-    if (exists) return;
+    if (existingSet.has(app.value.toLowerCase())) return;
     const rule: AppTargetRule = {
       id: Math.random().toString(36).slice(2, 10),
       enabled: true,
@@ -102,17 +79,16 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
       name: app.name,
       value: app.value,
     };
-    const nextMode = curPerApp.mode === 'global' ? 'blacklist' : curPerApp.mode;
     if (app.icon_data_url) {
       setIcons((prev) => ({ ...prev, [app.value]: app.icon_data_url! }));
     }
-    const nextTargets = [...curTargets, rule];
-    const message = curPerApp.mode === 'global'
-      ? t('«{name}» добавлено в исключения VPN', { name: app.name })
+    const nextTargets = [...targets, rule];
+    const message = perApp.mode === 'global'
+      ? t('Добавлено «{name}». Выберите режим в разделе «Приложения», чтобы включить список.', { name: app.name })
       : t('Добавлено «{name}»', { name: app.name });
     savePerApp(
-      { ...curPerApp, mode: nextMode, targets: nextTargets },
-      activePreset ? message + ' · ' + t('Пресет «{name}» обновлён', { name: activeLabel }) : message
+      { ...perApp, targets: nextTargets },
+      activePreset && perApp.mode !== 'global' ? message + ' · ' + t('Пресет «{name}» обновлён', { name: activeLabel }) : message
     );
   };
 
@@ -139,7 +115,7 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
     const next = targets.filter((t) => t.id !== id);
     savePerApp(
       { ...perApp, targets: next },
-      activePreset ? t('Удалено из пресета «{name}»', { name: activeLabel }) : undefined
+      activePreset && perApp.mode !== 'global' ? t('Удалено из пресета «{name}»', { name: activeLabel }) : undefined
     );
   };
 
@@ -179,7 +155,11 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
       onNotify(t('Введите название нового пресета'));
       return;
     }
-    const baseMode: PerAppMode = perApp.mode === 'global' ? 'blacklist' : perApp.mode;
+    if (perApp.mode === 'global') {
+      onNotify(t('Выберите режим списка для нового пресета.'));
+      return;
+    }
+    const baseMode = perApp.mode;
     const nextTargets = emptyList ? [] : targets.map((t) => ({ ...t }));
     const preset: PerAppPreset = {
       id: 'preset-' + Math.random().toString(36).slice(2, 9),
@@ -211,29 +191,32 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
 
   return (
     <>
-      <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <fieldset disabled={saving} className="panel" style={{ margin: 0, minWidth: 0, display: 'flex', flexDirection: 'column', gap: 12 }}>
         <div className="between" style={{ flexWrap: 'wrap' }}>
           <div>
             <div className="panel-title">{t('Маршрутизация приложений')}</div>
             <div className="text-sub" style={{ marginTop: 2 }}>
-              {t('Выберите, какие приложения используют VPN.')}
+              {t('Сначала действуют ваши блокировки, затем остальные пользовательские правила и правила приложений.')}
             </div>
           </div>
-          <div className="row" style={{ flexWrap: 'wrap' }} role="tablist">
+          <div className="row" style={{ flexWrap: 'wrap' }} role="group" aria-label={t('Маршрутизация приложений')}>
             <button
               className={`btn ${perApp.mode === 'global' ? 'btn-primary' : ''}`}
+              aria-pressed={perApp.mode === 'global'}
               onClick={() => handleModeChange('global')}
             >
-              {t('Весь Mac')}
+              {t('Без списка приложений')}
             </button>
             <button
               className={`btn ${perApp.mode === 'whitelist' ? 'btn-primary' : ''}`}
+              aria-pressed={perApp.mode === 'whitelist'}
               onClick={() => handleModeChange('whitelist')}
             >
               {t('Только выбранные в VPN')}
             </button>
             <button
               className={`btn ${perApp.mode === 'blacklist' ? 'btn-primary' : ''}`}
+              aria-pressed={perApp.mode === 'blacklist'}
               onClick={() => handleModeChange('blacklist')}
             >
               {t('Выбранные мимо VPN')}
@@ -247,6 +230,7 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
             <select
               className="select"
               style={{ width: 255 }}
+              aria-label={t('Пресет')}
               value={perApp.active_preset_id || ''}
               onChange={(e) => handleSelectPreset(e.target.value)}
             >
@@ -257,7 +241,7 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
                 </option>
               ))}
             </select>
-            {activePreset && !creatingNew && (
+            {activePreset && perApp.mode !== 'global' && !creatingNew && (
               <span className="badge badge-info" title={t('Все изменения в списке сохраняются в этом пресете')}>
                 {t('Автосохранение')}
               </span>
@@ -325,9 +309,9 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
             )}
           </div>
         </div>
-      </div>
+      </fieldset>
 
-      <div className="panel" style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <fieldset disabled={saving} className="panel" style={{ margin: 0, minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="between" style={{ flexWrap: 'wrap' }}>
           <div className="row" style={{ flexWrap: 'wrap' }}>
             <span className="panel-title">
@@ -337,7 +321,7 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
             </span>
             {perApp.mode === 'global' && targets.length > 0 && (
               <span className="badge badge-warning">
-                {t('В режиме «Весь Mac» список не действует')}
+                {t('Список приложений не действует')}
               </span>
             )}
           </div>
@@ -381,6 +365,7 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
                       <label className="switch">
                         <input
                           type="checkbox"
+                          aria-label={target.name}
                           checked={target.enabled}
                           onChange={(e) => handleToggleRule(target.id, e.target.checked)}
                         />
@@ -416,10 +401,11 @@ export const AppsTab: React.FC<Props> = ({ settings, onRefreshAll, onNotify }) =
             </table>
           </div>
         )}
-      </div>
+      </fieldset>
 
       {pickerOpen && (
         <AppPickerModal
+          saving={saving}
           existingValues={existingSet}
           onAdd={handleAddDiscovered}
           onClose={() => setPickerOpen(false)}

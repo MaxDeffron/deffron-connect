@@ -29,6 +29,7 @@ func TestBundleOmitsPrivateSettingsRoutesAndLogText(t *testing.T) {
 	s.RuleOverrides.AddedItems = map[string][]string{"private-group": {"private-site.example"}}
 	s.DPI.CustomDomains = []string{"private-dpi.example"}
 	s.DPI.Preset = "private-preset"
+	s.Failover.Priority = map[string][]string{"private-profile": {"private-backup"}}
 
 	cfg, err := configgen.BuildJSON(configgen.BuildInput{
 		Settings: s, SelectedNodeTag: "private-tag", CacheFilePath: `C:\Users\private-user\cache.db`,
@@ -46,6 +47,7 @@ func TestBundleOmitsPrivateSettingsRoutesAndLogText(t *testing.T) {
 	}
 	in := BundleInput{
 		Status: model.RuntimeStatus{
+			KillSwitchActive: true, Failover: model.FailoverStatus{State: "waiting", From: "private-source", To: "private-target"},
 			State: model.StateError, Mode: model.ModeTUN, SingBoxVersion: "sing-box version 1.14.4",
 			LastError:         "lookup private-gateway.example on [2001:db8::7]:53: no such host",
 			SelfHealTriggered: "private-path", SelectedNodeTag: "private-tag",
@@ -69,7 +71,7 @@ func TestBundleOmitsPrivateSettingsRoutesAndLogText(t *testing.T) {
 			t.Errorf("sensitive value in bundle: %q", leak)
 		}
 	}
-	for _, useful := range []string{"sing-box version 1.14.4", "whitelist", "routes=7", "1432", "vless", "8443", "dns-ovpn", "ws", "no such host", "[01:02:03] [core/error]", "timeout"} {
+	for _, useful := range []string{"sing-box version 1.14.4", "whitelist", "armed=true | **Failover** waiting\n", "routes=7", "1432", "vless", "8443", "dns-ovpn", "ws", "no such host", "[01:02:03] [core/error]", "timeout"} {
 		if !strings.Contains(bundle, useful) {
 			t.Errorf("missing diagnostic clue: %q", useful)
 		}

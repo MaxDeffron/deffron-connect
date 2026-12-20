@@ -1,11 +1,16 @@
 package netguard
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net/netip"
+	"os"
 	"os/exec"
-	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const networksetupBin = "/usr/sbin/networksetup"
@@ -20,213 +25,207 @@ var defaultMacBypassDomains = []string{
 	"192.168.0.0/16",
 }
 
-// EnableSystemProxy включает HTTP/HTTPS/SOCKS системный прокси на активных сетевых службах macOS (Wi-Fi, Ethernet)
-// через штатный networksetup и сохраняет исходное состояние в GuardJournal для точного отката.
+type networksetupFunc func(...string) (string, error)
+
+func runNetworksetup(args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, networksetupBin, args...).Output()
+	if err != nil {
+		return "", fmt.Errorf("networksetup %s: %w", args[0], err)
+	}
+	if strings.Contains(string(out), "** Error:") {
+		return "", fmt.Errorf("networksetup отклонил команду %s", args[0])
+	}
+	return string(out), nil
+}
+
 func EnableSystemProxy(store *JournalStore, listenPort uint16, extraBypass []string) error {
-	proxyAddr := fmt.Sprintf("127.0.0.1:%d", listenPort)
-	portStr := strconv.Itoa(int(listenPort))
+	return enableMacProxy(store, listenPort, extraBypass, runNetworksetup)
+}
 
+func enableMacProxy(store *JournalStore, port uint16, extra []string, run networksetupFunc) error {
+	if port == 0 {
+		return errors.New("неверный порт системного прокси")
+	}
 	j, err := store.Load()
-	if err != nil || j == nil {
+	if errors.Is(err, os.ErrNotExist) {
 		j = &GuardJournal{}
+	} else if err != nil {
+		return err
 	}
-
-	if runtime.GOOS != "darwin" {
-		j.ProxyActive = true
-		j.OurProxyAddress = proxyAddr
-		return store.Save(j)
-	}
-
-	services := listActiveMacNetworkServices()
-	if len(services) == 0 {
-		return fmt.Errorf("не найдено активных сетевых служб macOS (networksetup)")
-	}
-
-	if !j.ProxyActive {
-		var backups []MacServiceProxyBackup
-		for _, svc := range services {
-			backups = append(backups, readMacServiceProxyState(svc))
+	if j.ProxyActive {
+		// On reconnect snapshot any manual changes made since the previous apply.
+		if _, err := restoreMacProxy(store, j, run); err != nil {
+			return err
 		}
-		j.MacProxyBackups = backups
+	}
+	services, err := run("-listallnetworkservices")
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(services, "\n") {
+		svc := strings.TrimSpace(line)
+		if svc == "" || strings.HasPrefix(svc, "An asterisk") || strings.HasPrefix(svc, "*") {
+			continue
+		}
+		snapshot, err := readMacServiceProxyState(svc, run)
+		if err != nil {
+			return err
+		}
+		j.MacProxyBackups = append(j.MacProxyBackups, snapshot)
+	}
+	if len(j.MacProxyBackups) == 0 {
+		return errors.New("не найдено активных сетевых служб macOS (networksetup)")
 	}
 	j.ProxyActive = true
-	j.OurProxyAddress = proxyAddr
+	j.OurProxyAddress = fmt.Sprintf("127.0.0.1:%d", port)
+	j.MacProxyBypass = append(slices.Clone(defaultMacBypassDomains), extra...)
 	if err := store.Save(j); err != nil {
 		return err
 	}
 
-	bypass := append([]string{}, defaultMacBypassDomains...)
-	bypass = append(bypass, extraBypass...)
-
-	var firstErr error
-	applied := 0
-	for _, svc := range services {
-		e1 := exec.Command(networksetupBin, "-setwebproxy", svc, "127.0.0.1", portStr).Run()
-		e2 := exec.Command(networksetupBin, "-setsecurewebproxy", svc, "127.0.0.1", portStr).Run()
-		e3 := exec.Command(networksetupBin, "-setsocksfirewallproxy", svc, "127.0.0.1", portStr).Run()
-		if e1 != nil || e2 != nil || e3 != nil {
-			if firstErr == nil {
-				for _, e := range []error{e1, e2, e3} {
-					if e != nil {
-						firstErr = e
-						break
-					}
-				}
+	portText := strconv.Itoa(int(port))
+	for _, backup := range j.MacProxyBackups {
+		for _, kind := range []string{"webproxy", "securewebproxy", "socksfirewallproxy"} {
+			if _, err = run("-set"+kind, backup.Service, "127.0.0.1", portText); err != nil {
+				break
 			}
-			continue
 		}
-		applied++
-		args := append([]string{"-setproxybypassdomains", svc}, bypass...)
-		_ = exec.Command(networksetupBin, args...).Run()
-	}
-	if applied == 0 && firstErr != nil {
-		j.ProxyActive = false
-		if !j.TunActive {
-			_ = store.Clear()
-		} else {
-			_ = store.Save(j)
+		if err == nil {
+			_, err = run(append([]string{"-setproxybypassdomains", backup.Service}, j.MacProxyBypass...)...)
 		}
-		return fmt.Errorf("networksetup отклонил настройку прокси: %w", firstErr)
+		if err != nil {
+			_, rollback := restoreMacProxy(store, j, run)
+			return errors.Join(err, rollback)
+		}
 	}
 	return nil
 }
 
-// DisableSystemProxy откатывает системный прокси macOS к состоянию до включения (или выключает его на всех службах).
-func DisableSystemProxy(store *JournalStore, forceClear bool) (bool, error) {
-	j, _ := store.Load()
-
-	if runtime.GOOS != "darwin" {
-		if j != nil && j.ProxyActive {
-			j.ProxyActive = false
-			if !j.TunActive {
-				_ = store.Clear()
-			} else {
-				_ = store.Save(j)
-			}
-			return true, nil
-		}
+// Even an explicit recovery may only change proxy settings we still own.
+func DisableSystemProxy(store *JournalStore, _ bool) (bool, error) {
+	j, err := store.Load()
+	if errors.Is(err, os.ErrNotExist) || (err == nil && !j.ProxyActive) {
 		return false, nil
 	}
-
-	if j != nil && j.ProxyActive {
-		if len(j.MacProxyBackups) > 0 && !forceClear {
-			for _, b := range j.MacProxyBackups {
-				restoreMacServiceProxyState(b, j.OurProxyAddress)
-			}
-		} else {
-			for _, svc := range listActiveMacNetworkServices() {
-				turnOffMacServiceProxies(svc)
-			}
-		}
-		j.ProxyActive = false
-		j.MacProxyBackups = nil
-		if !j.TunActive {
-			_ = store.Clear()
-		} else {
-			_ = store.Save(j)
-		}
-		return true, nil
-	}
-
-	if forceClear {
-		svcs := listActiveMacNetworkServices()
-		for _, svc := range svcs {
-			turnOffMacServiceProxies(svc)
-		}
-		return len(svcs) > 0, nil
-	}
-	return false, nil
-}
-
-func turnOffMacServiceProxies(svc string) {
-	_ = exec.Command(networksetupBin, "-setwebproxystate", svc, "off").Run()
-	_ = exec.Command(networksetupBin, "-setsecurewebproxystate", svc, "off").Run()
-	_ = exec.Command(networksetupBin, "-setsocksfirewallproxystate", svc, "off").Run()
-}
-
-func restoreMacServiceProxyState(b MacServiceProxyBackup, ourAddr string) {
-	webAddr := fmt.Sprintf("%s:%s", b.WebServer, b.WebPort)
-	if b.WebEnabled && b.WebServer != "" && webAddr != ourAddr {
-		_ = exec.Command(networksetupBin, "-setwebproxy", b.Service, b.WebServer, b.WebPort).Run()
-	} else {
-		_ = exec.Command(networksetupBin, "-setwebproxystate", b.Service, "off").Run()
-	}
-
-	secAddr := fmt.Sprintf("%s:%s", b.SecureServer, b.SecurePort)
-	if b.SecureEnabled && b.SecureServer != "" && secAddr != ourAddr {
-		_ = exec.Command(networksetupBin, "-setsecurewebproxy", b.Service, b.SecureServer, b.SecurePort).Run()
-	} else {
-		_ = exec.Command(networksetupBin, "-setsecurewebproxystate", b.Service, "off").Run()
-	}
-
-	socksAddr := fmt.Sprintf("%s:%s", b.SocksServer, b.SocksPort)
-	if b.SocksEnabled && b.SocksServer != "" && socksAddr != ourAddr {
-		_ = exec.Command(networksetupBin, "-setsocksfirewallproxy", b.Service, b.SocksServer, b.SocksPort).Run()
-	} else {
-		_ = exec.Command(networksetupBin, "-setsocksfirewallproxystate", b.Service, "off").Run()
-	}
-
-	if len(b.BypassDomains) > 0 {
-		args := append([]string{"-setproxybypassdomains", b.Service}, b.BypassDomains...)
-		_ = exec.Command(networksetupBin, args...).Run()
-	}
-}
-
-func listActiveMacNetworkServices() []string {
-	out, err := exec.Command(networksetupBin, "-listallnetworkservices").Output()
 	if err != nil {
-		return nil
+		return false, err
 	}
-	var services []string
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "An asterisk") || strings.HasPrefix(line, "*") {
+	return restoreMacProxy(store, j, runNetworksetup)
+}
+
+func restoreMacProxy(store *JournalStore, j *GuardJournal, run networksetupFunc) (bool, error) {
+	addr, err := netip.ParseAddrPort(j.OurProxyAddress)
+	if err != nil || !j.ProxyActive || addr.Addr() != netip.MustParseAddr("127.0.0.1") || addr.Port() == 0 {
+		return false, errors.New("некорректный адрес прокси в журнале восстановления")
+	}
+	var changed bool
+	var failures []error
+	for _, prev := range j.MacProxyBackups {
+		cur, err := readMacServiceProxyState(prev.Service, run)
+		if err != nil {
+			failures = append(failures, err)
 			continue
 		}
-		services = append(services, line)
+		// networksetup manages three independent proxy endpoints on each service.
+		// Never restore over a replacement or a proxy the user disabled.
+		for _, p := range []struct {
+			kind               string
+			active             bool
+			server, port       string
+			enabledBefore      bool
+			oldServer, oldPort string
+		}{
+			{"webproxy", cur.WebEnabled, cur.WebServer, cur.WebPort, prev.WebEnabled, prev.WebServer, prev.WebPort},
+			{"securewebproxy", cur.SecureEnabled, cur.SecureServer, cur.SecurePort, prev.SecureEnabled, prev.SecureServer, prev.SecurePort},
+			{"socksfirewallproxy", cur.SocksEnabled, cur.SocksServer, cur.SocksPort, prev.SocksEnabled, prev.SocksServer, prev.SocksPort},
+		} {
+			if !p.active || p.server+":"+p.port != j.OurProxyAddress {
+				continue
+			}
+			if p.enabledBefore {
+				_, err = run("-set"+p.kind, prev.Service, p.oldServer, p.oldPort)
+			} else {
+				_, err = run("-set"+p.kind+"state", prev.Service, "off")
+			}
+			if err != nil {
+				failures = append(failures, err)
+			} else {
+				changed = true
+			}
+		}
+		// The bypass list is an independent setting. It can still need a retry
+		// after all three proxy endpoints were restored successfully.
+		if len(j.MacProxyBypass) != 0 && slices.Equal(cur.BypassDomains, j.MacProxyBypass) {
+			bypass := prev.BypassDomains
+			if len(bypass) == 0 {
+				bypass = []string{"Empty"}
+			}
+			if _, err := run(append([]string{"-setproxybypassdomains", prev.Service}, bypass...)...); err != nil {
+				failures = append(failures, err)
+			} else {
+				changed = true
+			}
+		}
 	}
-	return services
+	if len(failures) != 0 {
+		return changed, errors.Join(failures...)
+	}
+	j.ProxyActive = false
+	j.MacProxyBackups = nil
+	j.MacProxyBypass = nil
+	if j.TunActive {
+		return changed, store.Save(j)
+	}
+	return changed, store.Clear()
 }
 
-func readMacServiceProxyState(svc string) MacServiceProxyBackup {
+func readMacServiceProxyState(svc string, run networksetupFunc) (MacServiceProxyBackup, error) {
 	b := MacServiceProxyBackup{Service: svc}
-	b.WebEnabled, b.WebServer, b.WebPort = parseNetworksetupProxyInfo(svc, "-getwebproxy")
-	b.SecureEnabled, b.SecureServer, b.SecurePort = parseNetworksetupProxyInfo(svc, "-getsecurewebproxy")
-	b.SocksEnabled, b.SocksServer, b.SocksPort = parseNetworksetupProxyInfo(svc, "-getsocksfirewallproxy")
-
-	if out, err := exec.Command(networksetupBin, "-getproxybypassdomains", svc).Output(); err == nil {
-		for _, line := range strings.Split(string(out), "\n") {
-			line = strings.TrimSpace(line)
-			if line != "" && !strings.Contains(strings.ToLower(line), "aren't any bypass domains") {
-				b.BypassDomains = append(b.BypassDomains, line)
+	for _, field := range []struct {
+		flag         string
+		enabled      *bool
+		server, port *string
+	}{
+		{"-getwebproxy", &b.WebEnabled, &b.WebServer, &b.WebPort},
+		{"-getsecurewebproxy", &b.SecureEnabled, &b.SecureServer, &b.SecurePort},
+		{"-getsocksfirewallproxy", &b.SocksEnabled, &b.SocksServer, &b.SocksPort},
+	} {
+		out, err := run(field.flag, svc)
+		if err != nil {
+			return b, err
+		}
+		known := false
+		for _, line := range strings.Split(out, "\n") {
+			key, value, ok := strings.Cut(line, ":")
+			if !ok {
+				continue
+			}
+			value = strings.TrimSpace(value)
+			switch strings.ToLower(strings.TrimSpace(key)) {
+			case "enabled":
+				*field.enabled = strings.EqualFold(value, "yes")
+				known = *field.enabled || strings.EqualFold(value, "no")
+			case "server":
+				*field.server = value
+			case "port":
+				*field.port = value
 			}
 		}
+		if !known || (*field.enabled && (*field.server == "" || *field.port == "" || *field.port == "0")) {
+			return b, fmt.Errorf("не удалось прочитать настройки прокси macOS (%s)", field.flag)
+		}
 	}
-	return b
-}
-
-func parseNetworksetupProxyInfo(svc, flag string) (enabled bool, server, port string) {
-	out, err := exec.Command(networksetupBin, flag, svc).Output()
+	out, err := run("-getproxybypassdomains", svc)
 	if err != nil {
-		return false, "", ""
+		return b, err
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(k))
-		val := strings.TrimSpace(v)
-		switch key {
-		case "enabled":
-			enabled = strings.EqualFold(val, "yes")
-		case "server":
-			server = val
-		case "port":
-			if val != "0" {
-				port = val
-			}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.Contains(strings.ToLower(line), "aren't any bypass domains") {
+			b.BypassDomains = append(b.BypassDomains, line)
 		}
 	}
-	return enabled, server, port
+	return b, nil
 }

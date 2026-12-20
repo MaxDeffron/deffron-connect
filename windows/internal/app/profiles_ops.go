@@ -20,15 +20,28 @@ func (c *Controller) SelectNode(ctx context.Context, profileID, nodeTag string) 
 	c.opMu.Lock()
 	defer c.opMu.Unlock()
 
+	prevProfileID, prevTag := c.store.Selection()
+	if profileID == "" {
+		profileID = prevProfileID
+	}
+	if nodeTag == "" {
+		nodeTag = prevTag
+	}
+	if profileID == prevProfileID && nodeTag == prevTag {
+		c.mu.Lock()
+		idle := c.failover.status.To == "" && c.failover.status.State != "waiting" && c.failover.status.State != "checking"
+		c.mu.Unlock()
+		if idle {
+			return nil
+		}
+	}
+	if err := c.store.SetSelection(profileID, nodeTag); err != nil {
+		return err
+	}
 	c.mu.Lock()
 	connected := c.state == model.StateConnected && !c.shuttingDown
 	c.resetExitIPLocked()
 	c.mu.Unlock()
-
-	prevProfileID, prevTag := c.store.Selection()
-	if err := c.store.SetSelection(profileID, nodeTag); err != nil {
-		return err
-	}
 	if !connected {
 		return nil
 	}
@@ -43,6 +56,9 @@ func (c *Controller) SelectNode(ctx context.Context, profileID, nodeTag string) 
 		_ = c.store.SetSelection(prevProfileID, prevTag)
 		return err
 	}
+	c.mu.Lock()
+	c.restartFailoverLocked()
+	c.mu.Unlock()
 	_ = c.clash().CloseAllConnections(ctx)
 	return nil
 }
@@ -137,8 +153,25 @@ func (c *Controller) PingNodes(ctx context.Context, profileID string, onlyTag st
 	}
 	wg.Wait()
 
-	_ = c.store.UpsertProfile(*target, false)
-	return target, nil
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	// A slow ping cannot restore a deleted or replaced subscription.
+	current, err := c.currentRevisionLocked(target.ID, target.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	byTag := make(map[string]model.Node, len(target.Nodes))
+	for _, n := range target.Nodes {
+		byTag[n.Tag] = n
+	}
+	for i := range current.Nodes {
+		n := &current.Nodes[i]
+		m, ok := byTag[n.Tag]
+		if ok && n.Server == m.Server && n.Port == m.Port && m.TestedAt.After(n.TestedAt) {
+			n.LastPingMs, n.TestedAt = m.LastPingMs, m.TestedAt
+		}
+	}
+	return current, c.store.UpsertProfile(*current, false)
 }
 
 // ImportProfile создаёт профиль из URL подписки или вставленного набора прокси-ссылок.
@@ -188,7 +221,10 @@ func (c *Controller) ImportProfile(ctx context.Context, name, subURL, rawText st
 	if p.Name == "" {
 		p.Name = fmt.Sprintf("Профиль (%d нод)", len(p.Nodes))
 	}
-	if err := c.store.UpsertProfile(p, true); err != nil {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	// Importing a subscription never silently changes a live tunnel.
+	if err := c.store.UpsertProfile(p, !c.hasProfileSession()); err != nil {
 		return nil, err
 	}
 	return &p, nil
@@ -226,6 +262,11 @@ func (c *Controller) RefreshProfile(ctx context.Context, id string, modeOpt ...m
 			p.SubInfo = res.SubInfo
 			p.RawContent = res.RawBody
 			p.ResolvedClient = res.ResolvedClient
+			c.opMu.Lock()
+			defer c.opMu.Unlock()
+			if _, err := c.currentRevisionLocked(id, p.UpdatedAt); err != nil {
+				return nil, err
+			}
 			p.UpdatedAt = time.Now()
 			if err := c.store.UpsertProfile(p, false); err != nil {
 				return nil, err
@@ -234,4 +275,29 @@ func (c *Controller) RefreshProfile(ctx context.Context, id string, modeOpt ...m
 		}
 	}
 	return nil, fmt.Errorf("профиль не найден")
+}
+
+func (c *Controller) currentRevisionLocked(id string, updated time.Time) (*model.Profile, error) {
+	profiles, _, _ := c.store.GetProfiles()
+	for i := range profiles {
+		if p := &profiles[i]; p.ID == id && p.UpdatedAt.Equal(updated) {
+			return p, nil
+		}
+	}
+	return nil, fmt.Errorf("Профиль был изменён. Повторите операцию.")
+}
+
+func (c *Controller) hasProfileSession() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.state == model.StateConnected || c.usingServiceCore || c.servicePending
+}
+
+func (c *Controller) DeleteProfile(id string) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if active, _ := c.store.Selection(); active == id && c.hasProfileSession() {
+		return fmt.Errorf("Перед удалением активного профиля переключите профиль или отключите VPN.")
+	}
+	return c.store.DeleteProfile(id)
 }

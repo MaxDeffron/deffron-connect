@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
 	"myvpn/internal/netguard"
 )
@@ -39,6 +41,10 @@ func buildAPIMux(ctrl *Controller, onCopyClipboard func(text string) error, dial
 	registerPerAppRoutes(mux, dialogs)
 	registerRulesRoutes(mux, ctrl)
 	mux.HandleFunc("POST /api/check-config", ctrl.handleConfigCheck)
+	mux.HandleFunc("GET /api/components", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, integrity.Scan(filepath.Dir(ctrl.singBoxExe)))
+	})
 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, ctrl.Status(r.Context()))
@@ -91,8 +97,8 @@ func buildAPIMux(ctrl *Controller, onCopyClipboard func(text string) error, dial
 			ID string `json:"id"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		if err := ctrl.Store().DeleteProfile(req.ID); err != nil {
-			writeErr(w, http.StatusInternalServerError, err)
+		if err := ctrl.DeleteProfile(req.ID); err != nil {
+			writeErr(w, http.StatusConflict, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -145,21 +151,29 @@ func buildAPIMux(ctrl *Controller, onCopyClipboard func(text string) error, dial
 		writeJSON(w, http.StatusOK, ctrl.Store().GetSettings())
 	})
 	mux.HandleFunc("POST /api/settings", func(w http.ResponseWriter, r *http.Request) {
-		var next model.AppSettings
-		if err := json.NewDecoder(r.Body).Decode(&next); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
+		var patch json.RawMessage
+		dec := json.NewDecoder(r.Body)
+		if err := dec.Decode(&patch); err != nil || len(patch) == 0 || patch[0] != '{' || dec.Decode(&struct{}{}) != io.EOF {
+			writeErr(w, http.StatusBadRequest, fmt.Errorf("укажите настройки в формате JSON"))
 			return
 		}
-		if code, err := ctrl.applySettings(r.Context(), next); err != nil {
+		code, err := ctrl.changeSettings(r.Context(), func(next *model.AppSettings) error {
+			// JSON null would otherwise silently leave a numeric field unchanged.
+			var ports struct {
+				Mixed json.RawMessage `json:"mixed_port"`
+				API   json.RawMessage `json:"clash_api_port"`
+			}
+			if err := json.Unmarshal(patch, &ports); err != nil {
+				return err
+			}
+			if string(ports.Mixed) == "null" || string(ports.API) == "null" {
+				return fmt.Errorf("неверный порт")
+			}
+			return json.Unmarshal(patch, next)
+		})
+		if err != nil {
 			writeErr(w, code, err)
 			return
-		}
-		// Если модуль DPI сейчас запущен — горячо переприменяем его стратегию/фильтры
-		if !next.DryRunMode && ctrl.Status(r.Context()).DPI.Running {
-			if err := ctrl.StartDPI(r.Context()); err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
-			}
 		}
 		writeJSON(w, http.StatusOK, ctrl.Store().GetSettings())
 	})
@@ -227,7 +241,7 @@ func buildAPIMux(ctrl *Controller, onCopyClipboard func(text string) error, dial
 	registerHealRoute(mux, ctrl.EmergencyReset)
 
 	mux.HandleFunc("/api/debug-bundle", func(w http.ResponseWriter, r *http.Request) {
-		bundle := ctrl.BuildDebugBundle(r.Context())
+		bundle := ctrl.buildDebugBundle(r.Context(), r.URL.Query().Get("lang") == "en")
 		copied := false
 		if r.Method == http.MethodPost && onCopyClipboard != nil {
 			copied = onCopyClipboard(bundle) == nil
@@ -251,56 +265,6 @@ func registerHealRoute(mux *http.ServeMux, reset func(context.Context, bool) net
 		}
 		writeJSON(w, http.StatusOK, reset(r.Context(), *req.DryRun))
 	})
-}
-
-// Смена режима и перезапуск выполняются вместе, чтобы параллельный Disconnect
-// или запущенный ранее Connect не применили настройки другого сеанса.
-func (c *Controller) applySettings(ctx context.Context, next model.AppSettings) (int, error) {
-	c.opMu.Lock()
-	defer c.opMu.Unlock()
-	if next.Mode != model.ModeTUN && next.Mode != model.ModeTUNAndProxy && next.Mode != model.ModeSystemProxy {
-		return http.StatusBadRequest, fmt.Errorf("укажите режим подключения")
-	}
-	c.mu.Lock()
-	connected := c.state == model.StateConnected
-	active := connected || c.usingServiceCore || c.usingServiceDPI
-	stopping := c.shuttingDown
-	c.mu.Unlock()
-	if stopping {
-		return http.StatusConflict, fmt.Errorf("приложение завершает работу")
-	}
-	if next.DryRunMode && (active || c.localDPI.Status().Running) {
-		return http.StatusConflict, fmt.Errorf("перед включением Dry Run отключите VPN и DPI")
-	}
-
-	prev := c.store.GetSettings()
-	if err := c.store.UpdateSettings(next); err != nil {
-		return http.StatusInternalServerError, err
-	}
-	if next.DryRunMode {
-		c.mu.Lock()
-		c.resetExitIPLocked()
-		c.mu.Unlock()
-		c.ovpnWatcher.Stop()
-		return http.StatusOK, nil
-	}
-	if err := c.ApplyStartupPreferences(prev, next); err != nil {
-		_ = c.store.UpdateSettings(prev)
-		return http.StatusBadRequest, err
-	}
-	if !connected || !next.OpenVPN.Enabled {
-		c.SyncOpenVPNWatcher()
-	}
-	if connected {
-		if err := c.connectLocked(ctx); err != nil {
-			if c.isConnected() {
-				_ = c.store.UpdateSettings(prev)
-				c.SyncOpenVPNWatcher()
-			}
-			return http.StatusBadRequest, err
-		}
-	}
-	return http.StatusOK, nil
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

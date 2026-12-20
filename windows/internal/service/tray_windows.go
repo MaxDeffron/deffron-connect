@@ -2,20 +2,23 @@ package service
 
 import (
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// The existing shutdown window owns the icon. No extra event loop or service
-// is needed. Register the icon only while the main window is hidden.
+// The hidden shutdown window owns one icon for the desktop lifetime.
+// Showing or hiding the main window never changes the icon's identity.
 type Tray struct {
-	Title          string
-	OnOpen, OnQuit func()
+	Title                         string
+	OnOpen, OnQuit, OnUnavailable func()
 
-	mu              sync.Mutex
-	data            notifyIconData
-	active, english bool
+	mu                      sync.Mutex
+	data                    notifyIconData
+	active, english, closed bool
+	retry                   *time.Timer
+	send                    func(uintptr, *notifyIconData) bool
 }
 
 type notifyIconData struct {
@@ -36,6 +39,7 @@ type notifyIconData struct {
 const (
 	trayMessage   = 0x8000 + 37 // WM_APP
 	nimAdd        = 0
+	nimModify     = 1
 	nimDelete     = 2
 	nimSetVersion = 4
 	menuShow      = 1
@@ -66,34 +70,74 @@ func (t *Tray) bind(hwnd, instance uintptr) {
 	t.data = notifyIconData{size: uint32(unsafe.Sizeof(notifyIconData{})), window: hwnd, id: 1, flags: 0x87, message: trayMessage, icon: icon, version: 4}
 	caption, _ := windows.UTF16FromString(t.Title)
 	copy(t.data.tip[:127], caption)
+	t.registerLocked(4)
 }
 
 func (t *Tray) notify(op uintptr) bool {
+	if t.send != nil {
+		return t.send(op, &t.data)
+	}
 	ok, _, _ := shellNotifyIcon.Call(op, uintptr(unsafe.Pointer(&t.data)))
 	return ok != 0
 }
 
-func (t *Tray) Show(english bool) bool {
+// SetEnglish also works before the shell window has finished starting.
+func (t *Tray) SetEnglish(english bool) {
+	t.mu.Lock()
+	t.english = english
+	t.mu.Unlock()
+}
+
+// Confirm the icon still exists before hiding the only visible window.
+func (t *Tray) Ensure() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.english = english
+	return t.refreshLocked()
+}
+
+func (t *Tray) refreshLocked() bool {
+	if t.active && t.notify(nimModify) {
+		return true
+	}
+	t.active = false
+	return t.registerLocked(4)
+}
+
+func (t *Tray) registerLocked(retries int) bool {
+	if t.closed || t.data.window == 0 || t.data.icon == 0 {
+		return false
+	}
 	if t.active {
 		return true
 	}
-	if t.data.window == 0 || t.data.icon == 0 || !t.notify(nimAdd) {
-		return false
-	}
-	if !t.notify(nimSetVersion) {
+	if t.notify(nimAdd) {
+		if t.notify(nimSetVersion) {
+			t.active = true
+			return true
+		}
 		t.notify(nimDelete)
-		return false
 	}
-	t.active = true
-	return true
+	// Explorer may still be initializing at sign-in or after a restart.
+	// Only one bounded retry chain can run, with no background polling.
+	if retries > 0 && t.retry == nil {
+		t.retry = time.AfterFunc(time.Second, func() {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+			t.retry = nil
+			t.registerLocked(retries - 1)
+		})
+	}
+	return false
 }
 
 func (t *Tray) Remove() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.closed = true
+	if t.retry != nil {
+		t.retry.Stop()
+		t.retry = nil
+	}
 	if t.active {
 		t.notify(nimDelete)
 		t.active = false
@@ -101,12 +145,8 @@ func (t *Tray) Remove() {
 }
 
 func (t *Tray) taskbarRestart() {
-	t.mu.Lock()
-	active, english := t.active, t.english
-	t.active = false
-	t.mu.Unlock()
-	if active && !t.Show(english) {
-		go t.OnOpen()
+	if !t.Ensure() && t.OnUnavailable != nil {
+		go t.OnUnavailable()
 	}
 }
 

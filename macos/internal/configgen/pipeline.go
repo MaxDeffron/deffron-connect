@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 
 	"myvpn/internal/model"
@@ -86,15 +87,16 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 		}
 	}
 
-	// 2. Прогоняем конвейер слоёв правил:
-	// System -> OpenVPN -> PerApp(Blacklist) -> Geo/Custom(.ru/Яндекс/Телемост) -> PerApp(Whitelist + STUN guard) -> Final(STUN guard + LAN)
+	// First match wins. Preserve loop protection, OpenVPN and the opt-in
+	// regional exception, then let explicit app choices beat automatic DPI.
 	bctx := &BuildContext{}
 	applyLayer0System(bctx, settings)
 	applyLayer1OpenVPN(bctx, settings, in.OpenVPNState)
+	applyExplicitRules(bctx, settings)
 	if settings.PerApp.Mode == model.PerAppBlacklist {
 		applyLayer2PerApp(bctx, settings)
 	}
-	applyLayer3GeoAndCustom(bctx, settings)
+	applyRegionalRules(bctx, settings)
 	if settings.PerApp.Mode == model.PerAppWhitelist {
 		applyLayer2PerApp(bctx, settings)
 	}
@@ -184,16 +186,20 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 		finalRouteOutbound = TagDirect
 	}
 
-	resolverStrategy := string(settings.DomainStrategy)
-	if resolverStrategy == "" || resolverStrategy == string(model.StrategyAsIs) {
-		resolverStrategy = ""
-	}
+	resolverStrategy := dnsStrategy(settings.DomainStrategy)
 	clientDNSStrategy := resolverStrategy
 	if settings.DomainStrategy == model.StrategyPreferIPv4 || settings.DomainStrategy == "" {
 		clientDNSStrategy = string(model.StrategyIPv4Only)
 	}
 
 	cachePath := defaultStr(in.CacheFilePath, "cache.db")
+	// sing-box 1.14 rejects legacy rule-level strategy anywhere in a DNS
+	// configuration using response evaluation. Keep the global strategy.
+	if slices.ContainsFunc(bctx.DNSRules, func(r DNSRule) bool { return r.Action == "evaluate" }) {
+		for i := range bctx.DNSRules {
+			bctx.DNSRules[i].Strategy = ""
+		}
+	}
 	cfg := &SingConfig{
 		Log: &LogConfig{
 			Level:     defaultStr(settings.LogLevel, "info"),
@@ -233,4 +239,12 @@ func BuildStruct(in BuildInput) (*SingConfig, error) {
 	}
 
 	return cfg, nil
+}
+
+// An unspecified strategy leaves address selection to sing-box.
+func dnsStrategy(strategy model.DomainStrategy) string {
+	if strategy == model.StrategyAsIs {
+		return ""
+	}
+	return string(strategy)
 }

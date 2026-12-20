@@ -1,8 +1,10 @@
 package service
 
 import (
+	"errors"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -13,7 +15,7 @@ import (
 
 const (
 	winRunRegPath = `Software\Microsoft\Windows\CurrentVersion\Run`
-	winRunValName = "MyVPNClient"
+	winRunValName = "DeffronConnect"
 
 	wmQueryEndSession = 0x0011
 	wmEndSession      = 0x0016
@@ -57,33 +59,61 @@ type winMsg struct {
 	ptY     int32
 }
 
-// SyncAppAutostartRegistry включает или гарантированно удаляет автозапуск GUI-клиента в HKCU\...\Run.
-// По умолчанию (enabled == false) удаляет ключ, чтобы клиент никогда сам не стартовал при включении ПК.
+type startupKey interface {
+	GetStringValue(string) (string, uint32, error)
+	SetStringValue(string, string) error
+	DeleteValue(string) error
+}
+
 func SyncAppAutostartRegistry(enabled bool) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
 	k, err := registry.OpenKey(registry.CURRENT_USER, winRunRegPath, registry.SET_VALUE|registry.QUERY_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
-
-	if !enabled {
-		err = k.DeleteValue(winRunValName)
-		if err == registry.ErrNotExist {
-			return nil
-		}
-		return err
-	}
-
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	return k.SetStringValue(winRunValName, `"`+exe+`"`)
+	return setStartup(k, exe, enabled)
 }
 
-// WatchWindowsShutdown создаёт невидимое системное окно верхнего уровня и перехватывает выключение/перезагрузку ПК
-// (WM_QUERYENDSESSION / WM_ENDSESSION), чтобы синхронно сбросить системный прокси, TUN и WinDivert до выключения Windows.
-// Это гарантирует, что после включения ПК Hiddify и любые другие программы стартуют на абсолютно чистой сети.
+func setStartup(k startupKey, exe string, enabled bool) error {
+	expected := `"` + exe + `"`
+	cmd, kind, err := k.GetStringValue(winRunValName)
+	switch {
+	case errors.Is(err, registry.ErrNotExist):
+		if enabled {
+			return k.SetStringValue(winRunValName, expected)
+		}
+		return nil
+	case err != nil:
+		return err
+	case kind != registry.SZ || !strings.EqualFold(cmd, expected):
+		return errors.New("запись автозапуска принадлежит другой установке")
+	case !enabled:
+		return k.DeleteValue(winRunValName)
+	default:
+		return nil
+	}
+}
+
+func sessionMessage(msg uint32, wParam uintptr, shutdown func()) (uintptr, bool) {
+	switch msg {
+	case wmQueryEndSession:
+		// Windows may cancel this request after querying other applications.
+		return 1, true
+	case wmEndSession:
+		if wParam != 0 {
+			shutdown()
+		}
+		return 0, true
+	default:
+		return 0, false
+	}
+}
+
+// WatchWindowsShutdown runs the bounded application shutdown on confirmation.
 func WatchWindowsShutdown(onShutdown func(), tray *Tray) {
 	if onShutdown == nil {
 		return
@@ -98,7 +128,7 @@ func WatchWindowsShutdown(onShutdown func(), tray *Tray) {
 		defer runtime.UnlockOSThread()
 
 		hInst, _, _ := procGetModuleHandleW.Call(0)
-		clsName, _ := syscall.UTF16PtrFromString("MyVPNShutdownGuardWnd")
+		clsName, _ := syscall.UTF16PtrFromString("DeffronConnectShutdownGuardWnd")
 
 		taskbarName, _ := windows.UTF16PtrFromString("TaskbarCreated")
 		taskbarCreated, _, _ := modUser32.NewProc("RegisterWindowMessageW").Call(uintptr(unsafe.Pointer(taskbarName)))
@@ -111,16 +141,12 @@ func WatchWindowsShutdown(onShutdown func(), tray *Tray) {
 			case trayMessage:
 				tray.event(hwnd, lParam)
 				return 0
-			case wmQueryEndSession:
-				runCleanup()
-				return 1
-			case wmEndSession:
-				if wParam != 0 {
-					runCleanup()
-				}
-				return 0
 			case wmClose:
-				runCleanup()
+				// This is a message window, not the desktop's close button.
+				return 0
+			}
+			if result, handled := sessionMessage(msg, wParam, runCleanup); handled {
+				return result
 			}
 			ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
 			return ret

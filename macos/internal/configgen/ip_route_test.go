@@ -15,7 +15,7 @@ func TestDashboardUsesSelectorOnlyForLocalHTTPSChecks(t *testing.T) {
 			t.Fatal(err)
 		}
 		r := cfg.Route.Rules[0]
-		if r.Action != "route" || r.Outbound != TagProxySelect || !slices.Equal(r.Inbound, []string{"mixed-in"}) || !slices.Equal(r.Domain, []string{"ipwho.is", "api.ipify.org", "ident.me"}) || !slices.Equal(r.Port, []uint16{443}) || len(r.DomainSuffix) > 0 {
+		if !slices.Equal(r.ProcessName, []string{"myvpn", "MyVPN"}) || r.Action != "route" || r.Outbound != TagProxySelect || !slices.Equal(r.Inbound, []string{"mixed-in"}) || !slices.Equal(r.Domain, []string{"ipwho.is", "api.ipify.org", "ident.me"}) || !slices.Equal(r.Port, []uint16{443}) || len(r.DomainSuffix) > 0 {
 			t.Fatalf("unexpected dashboard route in %s: %+v", mode, r)
 		}
 		loop := cfg.Route.Rules[1]

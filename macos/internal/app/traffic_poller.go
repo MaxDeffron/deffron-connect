@@ -38,6 +38,14 @@ func (c *Controller) pollTrafficLoop(ctx context.Context) {
 		case now := <-ticker.C:
 			_, upTot, downTot, err := c.clash().GetConnections(ctx)
 			if err != nil {
+				// A failed traffic sample alone does not prove a core exit.
+				// Ask the daemon even if dashboard polling is suspended.
+				c.mu.Lock()
+				checkCore := c.usingServiceCore && ctx.Err() == nil
+				c.mu.Unlock()
+				if checkCore {
+					c.pollService(ctx, c.svcClient.Status)
+				}
 				continue
 			}
 
