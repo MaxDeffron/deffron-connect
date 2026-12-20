@@ -214,6 +214,12 @@ export interface OpenVPNLiveInfo {
   routes_count: number;
   dns_servers?: string[];
   dns_suffixes?: string[];
+  driver?: 'tap' | 'dco' | 'other';
+  dns_count?: number;
+  domains_count?: number;
+  guard_state?: 'waiting' | 'unsupported' | 'no_routes' | 'no_dns' | 'ready' | 'unknown' | 'updating';
+  guard_routes?: number;
+  guard_dns?: number;
 }
 
 export interface ExternalIPInfo {

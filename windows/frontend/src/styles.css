@@ -479,6 +479,13 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
   gap: 10px;
 }
 .settings-page { flex: none; gap: 12px; }
+.openvpn-header { flex-wrap: wrap; }
+.openvpn-header .badge, .quick-settings .text-muted { overflow-wrap: anywhere; }
+.openvpn-header .badge { height: auto; min-height: 20px; white-space: normal; }
+.openvpn-footer { max-width: 22vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.openvpn-diagnostics { display: grid; gap: 5px; }
+.openvpn-diagnostics .row { flex-wrap: wrap; gap: 5px; }
+.openvpn-diagnostics .warning { color: var(--warning-fg); }
 .settings-actions { justify-content: flex-end; }
 .settings-actions[data-dirty=true] {
   position: sticky;

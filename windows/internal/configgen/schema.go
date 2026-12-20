@@ -121,12 +121,18 @@ type ClashAPIConfig struct {
 
 // OpenVPNRuntimeState передаёт динамически обнаруженные параметры адаптера OpenVPN (для Этапа 2).
 type OpenVPNRuntimeState struct {
-	AdapterUp       bool
-	InterfaceName   string
-	GatewayIPs      []string // Внешние IP/32 самого сервера OpenVPN (исключаются из TUN заранее!)
-	RoutesCIDR      []string
-	DNSServers      []string
-	DNSSuffixes     []string
+	AdapterUp      bool
+	InterfaceName  string
+	InterfaceIndex uint32
+	InterfaceLUID  uint64
+	Driver         string
+	GatewayIPs     []string // Внешние IP/32 самого сервера OpenVPN (исключаются из TUN заранее!)
+	RoutesCIDR     []string
+	DNSServers     []string
+	DNSSuffixes    []string
+	// Work zones learned in this process while OpenVPN was up. Never
+	// persist these in preferences or use them to infer new resolvers.
+	ReservedDomains []string            `json:",omitempty"`
 	DomainResolvers map[string][]string // NRPT suffix to ordered, dedicated resolvers.
 	ServerIP        string
 }

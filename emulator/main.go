@@ -111,6 +111,9 @@ func run(args []string, out, stderr io.Writer) int {
 		} else {
 			hostForCase := host
 			hostForCase.PhysicalIfIdx = snap.PhysicalIfIdx
+			if f.name == "openvpn" {
+				hostForCase.OpenVPNRoutes = []string{"10.42.0.0/16"}
+			}
 			item.PhysicalIndex = snap.PhysicalIfIdx
 			item.DPI = snap.Winws.Enabled
 			item.FilterIndex = snap.Winws.FilterIfIdx

@@ -1,6 +1,6 @@
 # Deffron Connect
 
-**Desktop VPN client** · Windows v1.3.2 · macOS v1.2.1 · [MaxDeffron](https://github.com/MaxDeffron)
+**Desktop VPN client** · Windows v1.3.3 · macOS v1.2.1 · [MaxDeffron](https://github.com/MaxDeffron)
 
 Import a subscription or server link, choose a server, and decide which applications and destinations use the tunnel. Deffron Connect generates the routing configuration locally and runs it with [sing-box](https://github.com/SagerNet/sing-box). Bring your own servers or subscription.
 
@@ -40,7 +40,17 @@ Open **Diagnostics → App files** to check the installed files before connectin
 - **Platform integration** — The [Windows client](windows/) includes a background service, tray controls and optional DPI rules. The [macOS client](macos/) uses a launch daemon.
 - **Offline testing** — The [emulator](emulator/) checks routing decisions against synthetic traffic. Playwright tests both frontends with mocked backend responses.
 
-## Windows 1.3.2
+## Windows 1.3.3
+
+### Using a work VPN
+
+Keep using OpenVPN Connect for sign-in and approval. Turn on **Settings → OpenVPN compatibility** in Deffron Connect. Either client can connect first. Allow a few seconds for the adapter, routes and DNS settings to settle. If you updated an existing installation, [reinstall the matching Windows service](#upgrading-on-windows) first.
+
+With Kill Switch active, the Windows service checks for one OpenVPN Connect TAP or OpenVPN DCO interface. It allows the private IPv4 networks routed through that interface and limits system DNS requests to verified corporate resolvers on those networks. Public networks, IPv6 routes and generic TAP or Wintun drivers are outside this exception. For multiple active OpenVPN interfaces, enter the intended adapter name in Settings.
+
+The OpenVPN panel shows discovered networks and DNS servers separately from the rules installed by the service. The counters describe local configuration. They cannot confirm access to an internal site. No site probes are sent. The diagnostics report includes counts and status codes without work names or addresses.
+
+If your VPN supplies no work domains, enter a hostname such as `portal.corp.example` without a URL scheme or path. Dedicated Windows DNS policies take priority over regional rules. While compatibility is enabled, Deffron rejects queries it handles for configured work domains when the work adapter is absent. It also remembers discovered work zones in memory during temporary disconnects. Apps using independent DNS can behave differently.
 
 ### Window and system tray
 
@@ -60,7 +70,7 @@ The [verification guide](windows/docs/component-integrity.md) covers offline che
 
 The policy affects the entire PC and can interrupt another VPN. The service owns a [dynamic Windows Filtering Platform session](https://learn.microsoft.com/en-us/windows/win32/fwp/object-management). If the service itself exits, Windows removes its filters. There is no boot-time or persistent block. System proxy mode and macOS 1.2.1 have no kill switch.
 
-While the core is running, direct app, DPI and destination rules still use the normal network. During an outage only [specific exceptions](windows/internal/killswitch/README.md) can continue directly. A name, folder or domain rule alone cannot exempt an app at the firewall. Use an explicit DNS server instead of `local` with protection. Corporate VPN compatibility is limited to known OpenVPN executables and a recognized DCO interface.
+While the core is running, direct app, DPI and destination rules still use the normal network. During an outage only [specific exceptions](windows/internal/killswitch/README.md) can continue directly. A name, folder or domain rule alone cannot exempt an app at the firewall. Use an explicit DNS server instead of `local` with protection.
 
 ### Choosing a backup
 
@@ -147,7 +157,7 @@ cd ..\emulator
 go run . --myvpn ..\windows --matrix ..\windows\dist\matrix --strict --json
 ```
 
-The exporter generates seven synthetic configurations. The emulator validates them with the local core and checks 125 routing expectations without opening a tunnel. The matrix includes app inclusion and exclusion, conflicting destination rules, OpenVPN split DNS and the difference between a dashboard probe and a browser request. The Windows Go suite also exercises the real core with loopback-only proxy and DNS servers when the executable is available. Live connectivity, DNS behavior and egress IP still depend on the host network and the selected server.
+The exporter generates seven synthetic configurations. The emulator validates them with the local core and checks 129 routing expectations without opening a tunnel. The matrix includes app inclusion and exclusion, conflicting destination rules, OpenVPN split DNS and the difference between a dashboard probe and a browser request. For the work profile it checks Windows routes independently from TUN exclusions, including cached addresses. The Windows Go suite also exercises the real core with loopback-only proxy and DNS servers when the executable is available. Live connectivity, DNS behavior and egress IP still depend on the host network and the selected server.
 
 ## Keep profiles private
 

@@ -16,6 +16,7 @@ type HostEnv struct {
 	NICs                 []NIC
 	PhysicalIfIdx        int
 	OpenVPNTapIfIdx      int
+	OpenVPNRoutes        []string // Independent synthetic Windows routes, not sing-box rules.
 	MyVPNTunIfIdx        int
 	ISPSupportsIPv6      bool // У большинства региональных провайдеров РФ IPv6 отсутствует
 	TCPTimestampsEnabled bool // В Windows 10/11 по умолчанию RFC1323 timestamps = disabled!
@@ -118,6 +119,7 @@ type FlowTrace struct {
 	SingBoxRuleMatch   string
 	SingBoxOutbound    string // "proxy-select" | "direct" | "reject"
 	EgressIfIdx        int
+	ViaWorkRoute       bool // Windows selected the work interface for a TUN exclusion.
 	TunCapturedByDPI   bool // КРИТИЧНЫЙ БАГ: WinDivert перехватил пакет внутри виртуального deffron-tun!
 	PhysicalMatchedDPI bool
 	DPIProfileMatched  int // Номер сработавшего профиля --new (0 = не сработал)

@@ -2,6 +2,7 @@ package sim
 
 import (
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 )
@@ -101,6 +102,14 @@ func (e *Engine) TraceFlow(req FlowRequest) FlowTrace {
 		tr.SingBoxOutbound, tr.SingBoxRuleMatch, _ = e.SingBox.EvaluateRoute(req, tr.SelectedIPFamily, destIP)
 	}
 
+	// An exclusion delegates the decision to Windows. It is not by itself
+	// evidence of either a physical exit or a working corporate adapter.
+	if tr.SingBoxRuleMatch == "route-exclude-address" && e.Host.OpenVPNTapIfIdx > 0 &&
+		e.Host.OpenVPNTapIfIdx != e.Host.PhysicalIfIdx && matchCIDRStrings(net.ParseIP(destIP), e.Host.OpenVPNRoutes) {
+		tr.EgressIfIdx = e.Host.OpenVPNTapIfIdx
+		tr.ViaWorkRoute = true
+		return tr
+	}
 	switch tr.SingBoxOutbound {
 	case "reject":
 		tr.DeliveredOK = false

@@ -1,4 +1,21 @@
-import type { RuntimeStatus } from './types/api';
+import type { AppSettings, RuntimeStatus } from './types/api';
+
+const openVPNWarnings = {
+  unsupported: 'Kill Switch не смог выбрать совместимый адаптер OpenVPN. Проверьте тип и число активных адаптеров.',
+  no_routes: 'Kill Switch не подтвердил рабочие подсети OpenVPN. Проверьте маршруты рабочего VPN.',
+  no_dns: 'Kill Switch не подтвердил DNS-серверы OpenVPN для Windows. Внутренние сайты могут не открываться.',
+  unknown: 'Служба не подтвердила правила Kill Switch для OpenVPN. Доступ к рабочей сети может быть ограничен.',
+} as const;
+
+// Guard status describes installed filters, never a connectivity or DNS probe.
+export function openVPNGuard(settings: AppSettings, status: RuntimeStatus) {
+  const { adapter_up, guard_state: state } = status.openvpn;
+  if (!settings.openvpn.enabled || !state || state === 'waiting' || (!adapter_up && state !== 'unsupported')
+    || status.state !== 'connected' || settings.mode === 'system_proxy' || status.mode === 'system_proxy'
+    || settings.kill_switch === false) return;
+  if (state === 'ready' || state === 'updating') return { state };
+  return { state, warning: openVPNWarnings[state] };
+}
 
 export const failoverModes = {
   smart: 'Умный выбор',

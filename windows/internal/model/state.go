@@ -29,6 +29,17 @@ type TrafficSample struct {
 	DownTotal int64 `json:"down_total"`
 }
 
+// OpenVPNGuardInfo describes committed filters only. The helper derives it
+// from its own Windows snapshot, independently of the desktop's IPC input.
+type OpenVPNGuardInfo struct {
+	State      string `json:"state"`
+	Routes     int    `json:"routes"`
+	DNS        int    `json:"dns"`
+	IfIndex    uint32 `json:"if_index"`
+	IfLUID     uint64 `json:"if_luid"`
+	SnapshotID string `json:"snapshot_id,omitempty"`
+}
+
 // OpenVPNLiveInfo передаёт в UI живой статус обнаруженного адаптера OpenVPN.
 type OpenVPNLiveInfo struct {
 	Enabled       bool     `json:"enabled"`
@@ -37,6 +48,12 @@ type OpenVPNLiveInfo struct {
 	RoutesCount   int      `json:"routes_count"`
 	DNSServers    []string `json:"dns_servers,omitempty"`
 	DNSSuffixes   []string `json:"dns_suffixes,omitempty"`
+	Driver        string   `json:"driver,omitempty"`
+	DNSCount      int      `json:"dns_count"`
+	DomainsCount  int      `json:"domains_count"`
+	GuardState    string   `json:"guard_state,omitempty"`
+	GuardRoutes   int      `json:"guard_routes"`
+	GuardDNS      int      `json:"guard_dns"`
 }
 
 // DPIPresetInfo описывает доступный профиль стратегии Zapret (.bat).

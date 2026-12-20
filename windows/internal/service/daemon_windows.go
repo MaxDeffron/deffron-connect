@@ -15,6 +15,7 @@ import (
 	"myvpn/internal/engine"
 	"myvpn/internal/integrity"
 	"myvpn/internal/killswitch"
+	"myvpn/internal/model"
 	"myvpn/internal/netguard"
 )
 
@@ -155,7 +156,12 @@ func (d *Daemon) status() *DaemonStatusResponse {
 	if startedAt != nil {
 		startedUnix = startedAt.Unix()
 	}
+	var ovpn model.OpenVPNGuardInfo
+	if g, ok := d.guard.(interface{ OpenVPNStatus() model.OpenVPNGuardInfo }); ok {
+		ovpn = g.OpenVPNStatus()
+	}
 	return &DaemonStatusResponse{
+		OpenVPNGuard:     ovpn,
 		KillSwitchActive: d.guard.Active(),
 		Running:          running,
 		StartedAtUnix:    startedUnix,

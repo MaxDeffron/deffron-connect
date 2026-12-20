@@ -15,9 +15,12 @@ import (
 func TestCorporateDNSLoopback(t *testing.T) {
 	s := model.DefaultSettings()
 	s.OpenVPN.Enabled = true
+	s.DirectRu, s.BlockForeignRuMirrors = true, true
 	s.DomainStrategy = model.StrategyAsIs
 	cfg, err := BuildStruct(BuildInput{Settings: s, Nodes: sampleNodes(), OpenVPNState: &OpenVPNRuntimeState{
 		AdapterUp: true, InterfaceName: "OpenVPN", DNSServers: []string{"192.0.2.9", "192.0.2.1"}, DNSSuffixes: []string{".corp.test"},
+		DomainResolvers: map[string][]string{".int.example.ru": {"192.0.2.8", "192.0.2.4"}},
+		ReservedDomains: []string{".gone.example.ru"},
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -90,6 +93,9 @@ func TestCorporateDNSLoopback(t *testing.T) {
 		tags []string
 	}{
 		{"good.corp.test.", 0, []string{TagDNSOVPN}},
+		{"portal.int.example.ru.", 0, []string{TagDNSOVPN + "-3"}},
+		{"portal.gone.example.ru.", dnsmessage.RCodeRefused, nil},
+		{"public.example.ru.", 0, []string{TagDNSRu}},
 		{"corp.test.", 0, []string{TagDNSOVPN}},
 		{"absent.corp.test.", dnsmessage.RCodeNameError, []string{TagDNSOVPN}},
 		{"down.corp.test.", 0, []string{TagDNSOVPN, TagDNSOVPN + "-2"}},

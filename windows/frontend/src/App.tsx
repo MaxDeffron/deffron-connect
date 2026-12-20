@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { localizeError, useI18n, type MessageKey } from './i18n';
 import { api } from './api/client';
-import { connectionView } from './connection';
+import { connectionView, openVPNGuard } from './connection';
 import { APP_VERSION, applyBrandToDocument } from './brand/brandConfig';
 import { BrandSidebarLogo } from './brand/BrandVisuals';
 import { AppsTab } from './components/AppsTab';
@@ -46,6 +46,14 @@ applyBrandToDocument();
 export const App: React.FC = () => {
   const { t, locale, setLocale } = useI18n();
   const [tab, setTab] = useState<TabKey>('dashboard');
+  const focusOpenVPN = useRef(false);
+  useEffect(() => {
+    if (tab !== 'settings' || !focusOpenVPN.current) return;
+    focusOpenVPN.current = false;
+    const panel = document.getElementById('openvpn-settings');
+    panel?.focus();
+    panel?.scrollIntoView({ block: 'center' });
+  }, [tab]);
   const [rulesFilter, setRulesFilter] = useState<RulesFilter>('all');
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     return (localStorage.getItem('myvpn-theme') as 'dark' | 'light') || 'dark';
@@ -149,6 +157,7 @@ export const App: React.FC = () => {
   }
 
   const { connected: isConnected, warning, detail, blocked, uncertain, dotClass } = connectionView(status);
+  const workWarning = tab === 'dashboard' && status.openvpn.adapter_up && !uncertain && openVPNGuard(settings, status)?.warning;
 
   return (
     <div className="app-shell">
@@ -293,7 +302,7 @@ export const App: React.FC = () => {
           </div>
         </header>
 
-        {(blocked || uncertain || status.core_warning || status.proxy_warning || settings.mode === 'system_proxy') && (
+        {(blocked || uncertain || status.core_warning || status.proxy_warning || workWarning || settings.mode === 'system_proxy') && (
           <div className="network-warnings" data-blocked={!!blocked}>
             {(blocked || uncertain) && (
               <div className="between" role="alert">
@@ -309,6 +318,14 @@ export const App: React.FC = () => {
             )}
             {status.core_warning && <div role="alert">{localizeError(status.core_warning)}</div>}
             {status.proxy_warning && <div role="alert">{localizeError(status.proxy_warning)}</div>}
+            {workWarning && (
+              <div className="between" role="status">
+                <span>{t(workWarning)}</span>
+                <button className="btn btn-sm" onClick={() => { focusOpenVPN.current = true; setTab('settings'); }}>
+                  {t('Настроить OpenVPN')}
+                </button>
+              </div>
+            )}
             {settings.mode === 'system_proxy' && (
               <div>{t('Правила действуют только для трафика, который приложения отправляют через системный прокси. Остальные соединения могут идти напрямую.')}</div>
             )}
@@ -417,7 +434,7 @@ export const App: React.FC = () => {
         </div>
         <div className="row" style={{ gap: 14 }}>
           {settings.openvpn.enabled && (
-            <span>
+            <span className="openvpn-footer" title={status.openvpn.interface_name}>
               OpenVPN: {status.openvpn.adapter_up ? status.openvpn.interface_name : t('Ожидание')}
             </span>
           )}

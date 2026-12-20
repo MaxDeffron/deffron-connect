@@ -46,13 +46,14 @@ type response struct {
 }
 
 type DaemonStatusResponse struct {
-	KillSwitchActive bool              `json:"kill_switch_active"`
-	Running          bool              `json:"running"`
-	StartedAtUnix    int64             `json:"started_at_unix,omitempty"`
-	LastError        string            `json:"last_error,omitempty"`
-	SingBoxVersion   string            `json:"sing_box_version"`
-	DPI              model.DPILiveInfo `json:"dpi"`
-	RecentLogs       []model.LogEntry  `json:"recent_logs"`
+	OpenVPNGuard     model.OpenVPNGuardInfo `json:"openvpn_guard"`
+	KillSwitchActive bool                   `json:"kill_switch_active"`
+	Running          bool                   `json:"running"`
+	StartedAtUnix    int64                  `json:"started_at_unix,omitempty"`
+	LastError        string                 `json:"last_error,omitempty"`
+	SingBoxVersion   string                 `json:"sing_box_version"`
+	DPI              model.DPILiveInfo      `json:"dpi"`
+	RecentLogs       []model.LogEntry       `json:"recent_logs"`
 }
 
 func writeFrame(w io.Writer, value any) error {

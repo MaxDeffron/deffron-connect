@@ -83,3 +83,81 @@ func TestGenericWintunNeedsExplicitSelection(t *testing.T) {
 		t.Fatal("explicit override ignored")
 	}
 }
+
+func TestOpenVPNIdentityAndAmbiguity(t *testing.T) {
+	const dco = "OpenVPN Data Channel Offload"
+	const tap = "TAP-Windows Adapter V9 for OpenVPN Connect"
+	s := model.DefaultSettings()
+	office := RawAdapterInfo{
+		FriendlyName: "Office", Description: tap + " #2",
+		OperUp: true, IfIndex: 20, LUID: 12345678901, IPv4Prefixes: []string{"10.1.2.4/24"},
+	}
+	other := RawAdapterInfo{
+		FriendlyName: "Second profile", Description: dco,
+		OperUp: true, IfIndex: 21, LUID: 23456789012, IPv4Prefixes: []string{"10.1.3.4/24"},
+	}
+	generic := RawAdapterInfo{
+		FriendlyName: "OpenVPN", Description: "Wintun Userspace Tunnel",
+		OperUp: true, IfIndex: 22, IPv4Prefixes: []string{"10.1.4.4/24"},
+	}
+	for _, adapters := range [][]RawAdapterInfo{{generic, office}, {office, generic}} {
+		got := AnalyzeSnapshot(adapters, nil, s)
+		if !got.AdapterUp || got.Driver != "tap" || got.InterfaceIndex != office.IfIndex ||
+			got.InterfaceLUID != office.LUID || got.InterfaceName != office.FriendlyName {
+			t.Fatalf("wrong TAP selection: %+v", got)
+		}
+	}
+	for _, desc := range []string{dco, tap + " #3"} {
+		other.Description = desc
+		both := []RawAdapterInfo{office, other}
+		if a, status := SelectAdapterStatus(both, s); a != nil || status != "ambiguous" {
+			t.Fatalf("two live OpenVPN adapters must require a choice: %v %s", a, status)
+		}
+		if got := AnalyzeSnapshot(both, nil, s); got.AdapterUp || got.Driver != "other" {
+			t.Fatalf("ambiguous interface reported as active: %+v", got)
+		}
+		s.OpenVPN.AdapterName = " second PROFILE "
+		if got := AnalyzeSnapshot(both, nil, s); got.InterfaceLUID != other.LUID || got.Driver != DriverKind(desc) {
+			t.Fatalf("explicit adapter ignored: %+v", got)
+		}
+		s.OpenVPN.AdapterName = ""
+	}
+	for _, desc := range []string{dco + " #0", dco + " #02", dco + " cloned", tap + " #2x",
+		"OpenVPN", "TAP-Windows Adapter V9", "Wintun Userspace Tunnel", "Ethernet", ""} {
+		generic.Description = desc
+		if DriverKind(desc) != "other" {
+			t.Fatalf("trusted ambiguous driver description: %q", desc)
+		}
+		if got := AnalyzeSnapshot([]RawAdapterInfo{generic}, nil, s); got.AdapterUp || got.Driver != "other" {
+			t.Fatalf("trusted an alias: %q %+v", desc, got)
+		}
+	}
+}
+
+func TestOpenVPNRejectsOwnAndUnusableInterfaces(t *testing.T) {
+	s := model.DefaultSettings()
+	s.TunName = "Local TUN"
+	a := RawAdapterInfo{
+		FriendlyName: "Office", Description: "OpenVPN Data Channel Offload #2",
+		OperUp: true, IPv4Prefixes: []string{"10.2.0.2/24"},
+	}
+	for _, name := range []string{"Hiddify", "Hiddify Tunnel", "tun0", "local tun", "myvpn-tun", "deffron-tun"} {
+		a.FriendlyName = name
+		s.OpenVPN.AdapterName = name
+		if SelectAdapter([]RawAdapterInfo{a}, s) != nil {
+			t.Errorf("accepted excluded interface %q", name)
+		}
+	}
+	a.FriendlyName = "Office"
+	s.OpenVPN.AdapterName = ""
+	for _, ip := range []string{"", "bad", "0.0.0.0/0", "127.0.0.1/8", "169.254.0.1/16", "224.0.0.1/4", "172.19.0.1/28", "172.20.0.1/30"} {
+		a.IPv4Prefixes = []string{ip}
+		if SelectAdapter([]RawAdapterInfo{a}, s) != nil {
+			t.Errorf("accepted invalid client address %q", ip)
+		}
+	}
+	a.OperUp, a.IPv4Prefixes = false, []string{"10.1.2.3/32"}
+	if SelectAdapter([]RawAdapterInfo{a}, s) != nil {
+		t.Fatal("accepted disconnected adapter")
+	}
+}

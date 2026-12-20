@@ -44,8 +44,15 @@ func BuildSafeDebugBundle(in BundleInput) string {
 			st.Service.Installed, st.Service.Running, st.Service.IsAdmin)
 		fmt.Fprintf(&b, "- **Kill Switch** armed=%t | **Failover** %s\n", st.KillSwitchActive,
 			known(st.Failover.State, "idle", "checking", "switching", "waiting", "switched"))
-		fmt.Fprintf(&b, "- **OpenVPN** enabled=%t, adapter_up=%t, routes=%d, dns_servers=%d\n",
-			s.OpenVPN.Enabled, st.OpenVPN.AdapterUp, st.OpenVPN.RoutesCount, len(st.OpenVPN.DNSServers))
+		work := st.OpenVPN
+		fmt.Fprintf(&b, "- **OpenVPN** enabled=%t, adapter_up=%t, driver=%s, routes=%d, dns_servers=%d, zones=%d\n",
+			s.OpenVPN.Enabled, work.AdapterUp, known(work.Driver, "tap", "dco", "other"),
+			work.RoutesCount, work.DNSCount, work.DomainsCount)
+		if work.GuardState != "" {
+			fmt.Fprintf(&b, "- **OpenVPN Kill Switch** state=%s, allowed_routes=%d, allowed_dns=%d\n",
+				known(work.GuardState, "waiting", "unsupported", "updating", "no_routes", "no_dns", "ready", "unknown"),
+				work.GuardRoutes, work.GuardDNS)
+		}
 		fmt.Fprintf(&b, "- **DPI** enabled=%t, available=%t, running=%t, error=%t\n",
 			s.DPI.Enabled, st.DPI.Available, st.DPI.Running, st.DPI.LastError != "")
 	}
