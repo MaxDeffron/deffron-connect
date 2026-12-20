@@ -38,12 +38,19 @@ Checks reject reparse points in the component tree. Windows read handles stay op
 
 ## GitHub build provenance
 
-The [Windows provenance workflow](../../.github/workflows/windows-provenance.yml) runs manually on a release tag that matches the Windows package version. The workflow must be present on the default branch before dispatch. A Windows job builds the desktop and helper from the tagged checkout. A second job receives only the selected build artifact and creates [GitHub artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) using Sigstore. It has no release publishing permission.
+The [Windows workflow](../../.github/workflows/windows-provenance.yml) tests and builds branches named `release/vX.Y.Z`. Pushing a matching `vX.Y.Z` tag runs the build again. A separate job creates [GitHub artifact attestations](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations) using Sigstore for the ZIP and all four files in it. Only a successful tagged push in the official repository enables the release job. Manual runs on a tag build and attest without publishing.
 
-The artifact contains four files. It omits third-party executables and drivers. After a successful workflow run, verify the extracted files with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify). Set the expected release tag independently of the download.
+Verify the downloaded ZIP with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) from its download directory. Choose the expected release tag independently of the file.
 
 ```powershell
-$tag = 'v1.3.1'
+$repo = 'MaxDeffron/deffron-connect'
+gh attestation verify .\DeffronConnect-1.3.2-Windows-x64.zip --repo $repo --source-ref refs/tags/v1.3.2 --signer-workflow "$repo/.github/workflows/windows-provenance.yml" --deny-self-hosted-runners
+```
+
+After the ZIP passes verification, extract it. To verify individual files again from the extracted directory, run
+
+```powershell
+$tag = 'v1.3.2'
 $repo = 'MaxDeffron/deffron-connect'
 foreach ($file in 'DeffronConnect.exe', 'bin/myvpn-service.exe', 'runtime.sha256', 'SHA256SUMS.txt') {
     gh attestation verify $file --repo $repo --source-ref "refs/tags/$tag" --signer-workflow "$repo/.github/workflows/windows-provenance.yml" --deny-self-hosted-runners

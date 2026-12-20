@@ -26,7 +26,8 @@ const fixtures = {
   }] },
 };
 
-async function checkWindowAndDNS(page) {
+async function checkWindowClose(page, saves) {
+  const before = saves.length;
   await page.addInitScript(() => {
     window.events = [];
     const listeners = {};
@@ -36,32 +37,74 @@ async function checkWindowAndDNS(page) {
     };
     window.closePrompt = (failed = false) => listeners['window:ask'](failed);
   });
-  await page.reload();
-  await page.locator('.nav-item').last().click();
   const mode = page.getByRole('combobox', { name: 'When closing the window' });
-  assert.equal(await mode.inputValue(), 'exit');
-  await mode.selectOption('ask');
-  await page.reload();
-  await page.locator('.nav-item').last().click();
-  assert.equal(await mode.inputValue(), 'ask');
-  assert.deepEqual(await page.evaluate(() => window.events.at(-1)), ['window:configure', 'ask', 'en']);
-  await page.evaluate(() => window.closePrompt());
   const dialog = page.getByRole('dialog');
-  await dialog.getByRole('button', { name: 'Minimize to tray' }).waitFor();
+  const lastEvent = () => page.evaluate(() => window.events.at(-1));
+  const savedMode = () => page.evaluate(() => localStorage.getItem('myvpn-window-close'));
+  const reloadSettings = async expected => {
+    await page.reload();
+    await page.locator('.nav-item').last().click();
+    assert.equal(await mode.inputValue(), expected);
+    assert.deepEqual(await lastEvent(), ['window:configure', expected, 'en']);
+  };
+  const showPrompt = async (failed = false) => {
+    await page.evaluate(failed => window.closePrompt(failed), failed);
+    await dialog.waitFor();
+    assert.ok(await dialog.evaluate(d => d.scrollWidth <= d.clientWidth && d.scrollHeight <= d.clientHeight));
+  };
+
+  await reloadSettings('ask');
+  assert.equal(await savedMode(), null);
+  await page.getByText(/The icon stays in the system tray until you quit/).scrollIntoViewIfNeeded();
+  if (shots) await page.screenshot({ animations: 'disabled', path: shots + '/tray-settings-en-900x600.png' });
+  await showPrompt();
+  await dialog.getByText('Close the window?').waitFor();
   if (shots) await page.screenshot({ animations: 'disabled', path: shots + '/tray-choice-en-900x600.png' });
   await page.keyboard.press('Escape');
   await dialog.waitFor({ state: 'detached' });
+
+  await page.locator('.language-switch [lang=ru]').click();
+  await page.getByText(/Значок остаётся в трее до выхода из приложения/).scrollIntoViewIfNeeded();
+  assert.deepEqual(await lastEvent(), ['window:configure', 'ask', 'ru']);
+  if (shots) await page.screenshot({ animations: 'disabled', path: shots + '/tray-settings-ru-900x600.png' });
+  await showPrompt();
+  await dialog.getByText('Закрыть окно?').waitFor();
+  if (shots) await page.screenshot({ animations: 'disabled', path: shots + '/tray-choice-ru-900x600.png' });
+  await dialog.getByRole('button', { name: 'Отмена' }).click();
+  await dialog.waitFor({ state: 'detached' });
   assert.ok(await page.evaluate(() => !window.events.some(e => e[0] === 'window:choice')));
-  await page.evaluate(() => window.closePrompt());
+
+  // A one-time decision must not replace the default or a saved preference.
+  await page.locator('.language-switch [lang=en]').click();
+  await showPrompt();
   await dialog.getByRole('button', { name: 'Minimize to tray' }).click();
-  assert.deepEqual(await page.evaluate(() => window.events.at(-1)), ['window:choice', 'tray']);
-  await mode.selectOption('tray');
-  assert.deepEqual(await page.evaluate(() => window.events.at(-1)), ['window:configure', 'tray', 'en']);
-  await page.evaluate(() => window.closePrompt(true));
+  assert.deepEqual(await lastEvent(), ['window:choice', 'tray']);
+  assert.equal(await savedMode(), null);
+  await page.evaluate(() => localStorage.setItem('myvpn-window-close', 'invalid'));
+  await reloadSettings('ask');
+  for (const choice of ['exit', 'ask', 'tray']) {
+    await mode.selectOption(choice);
+    assert.equal(await savedMode(), choice);
+    assert.deepEqual(await lastEvent(), ['window:configure', choice, 'en']);
+    await reloadSettings(choice);
+  }
+
+  await showPrompt(true);
   await dialog.getByText('Tray icon unavailable').waitFor();
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.deepEqual(await lastEvent(), ['window:configure', 'tray', 'en']);
+  await showPrompt(true);
+  await dialog.getByRole('button', { name: 'Minimize to tray' }).click();
+  assert.deepEqual(await lastEvent(), ['window:choice', 'tray']);
+  await showPrompt(true);
   await dialog.getByRole('button', { name: 'Quit' }).click();
-  assert.deepEqual(await page.evaluate(() => window.events.at(-1)), ['window:choice', 'exit']);
-  await mode.selectOption('exit');
+  assert.deepEqual(await lastEvent(), ['window:choice', 'exit']);
+  assert.equal(await savedMode(), 'tray');
+  assert.equal(saves.length, before);
+}
+
+async function checkDNS(page) {
   await page.locator('.nav-item').nth(1).click();
   const dns = page.getByRole('combobox', {name: 'DNS for DPI domains'});
   assert.equal(await dns.inputValue(), 'direct');
@@ -792,6 +835,7 @@ try {
   await page.getByText('Туннель отключён', { exact: true }).waitFor();
   assert.equal(await page.locator('html').getAttribute('data-brand'), 'deffron');
   assert.equal(await page.title(), clientName);
+  await page.getByText('v1.3.2', { exact: true }).waitFor();
   assert.equal(await page.locator('.brand-wordmark').getAttribute('alt'), clientName);
   const author = page.getByRole('link', { name: 'by MaxDeffron', exact: true });
   assert.equal(await author.getAttribute('href'), 'https://github.com/MaxDeffron');
@@ -880,7 +924,7 @@ try {
   await dialog.getByText('Diagnostics copied to clipboard').waitFor();
   const copied = await page.evaluate(() => window.copied);
   assert.match(copied, /check=ok routes=11 dns=5/);
-  assert.ok(copied.startsWith(clientName + ' v1.3.1'));
+  assert.ok(copied.startsWith(clientName + ' v1.3.2'));
   assert.match(copied, /Deffron Connect Safe Debug Bundle/);
   assert.match(copied, /core=verified\ntun=verified\nservice=verified\ndpi=optional/);
   assert.equal(fileChecks, 1);
@@ -942,7 +986,8 @@ try {
   await selector.selectOption('saved');
   await page.getByText('Demo 3', { exact: true }).waitFor();
   assert.deepEqual(settings.per_app.targets, targets);
-  await checkWindowAndDNS(page);
+  await checkWindowClose(page, saves);
+  await checkDNS(page);
   await checkSettingsDrafts(page, settings, saves);
   await checkAppRouting(page, settings, saves);
   await checkNodeClicks(page);

@@ -1,6 +1,9 @@
 name: Windows provenance
 
 on:
+  push:
+    branches: ['release/v*']
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -8,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' || github.ref_type == 'tag'
     runs-on: windows-latest
     timeout-minutes: 25
     outputs:
@@ -17,12 +20,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Match the release tag to the source version
+      - name: Check the release version
         shell: pwsh
         run: |
           $version = (Get-Content windows/frontend/package.json -Raw | ConvertFrom-Json).version
-          if ($version -cnotmatch '^\d+\.\d+\.\d+$' -or $env:GITHUB_REF_NAME -cne "v$version") {
-            throw 'Choose the release tag for this Windows version.'
+          $ref = if ($env:GITHUB_REF_TYPE -eq 'tag') { "v$version" } else { "release/v$version" }
+          if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or $env:GITHUB_REF_NAME -cne $ref) {
+            throw 'Release ref and Windows version must match.'
           }
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -50,18 +54,26 @@ jobs:
           foreach ($file in $files) {
             if (!(Test-Path -LiteralPath "dist/DeffronConnect/$file" -PathType Leaf)) { throw "Missing $file" }
           }
+          $package = (Resolve-Path 'dist/DeffronConnect').Path
+          $actual = @(Get-ChildItem -LiteralPath $package -File -Recurse -Force)
+          if ($actual.Count -ne $files.Count) { throw 'Unexpected files in the Windows package.' }
+          $version = (Get-Content frontend/package.json -Raw | ConvertFrom-Json).version
+          $archive = Join-Path $PWD "dist/DeffronConnect-$version-Windows-x64.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory($package, $archive)
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: deffron-connect-windows-x64-first-party-${{ github.run_attempt }}
           if-no-files-found: error
           path: |
+            windows/dist/DeffronConnect-*-Windows-x64.zip
             windows/dist/DeffronConnect/DeffronConnect.exe
             windows/dist/DeffronConnect/bin/myvpn-service.exe
             windows/dist/DeffronConnect/runtime.sha256
             windows/dist/DeffronConnect/SHA256SUMS.txt
 
   attest:
+    if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -79,15 +91,45 @@ jobs:
       - name: Verify the file set without executing any downloaded code
         working-directory: output
         run: |
-          test -s DeffronConnect.exe
-          test -s bin/myvpn-service.exe
-          test -s runtime.sha256
-          test -s SHA256SUMS.txt
+          test -s "DeffronConnect-${GITHUB_REF_NAME#v}-Windows-x64.zip"
+          test -s DeffronConnect/DeffronConnect.exe
+          test -s DeffronConnect/bin/myvpn-service.exe
+          test -s DeffronConnect/runtime.sha256
+          test -s DeffronConnect/SHA256SUMS.txt
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           create-storage-record: false
           subject-path: |
-            output/DeffronConnect.exe
-            output/bin/myvpn-service.exe
-            output/runtime.sha256
-            output/SHA256SUMS.txt
+            output/DeffronConnect-*-Windows-x64.zip
+            output/DeffronConnect/DeffronConnect.exe
+            output/DeffronConnect/bin/myvpn-service.exe
+            output/DeffronConnect/runtime.sha256
+            output/DeffronConnect/SHA256SUMS.txt
+
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'MaxDeffron/deffron-connect'
+    needs: [build, attest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          digest-mismatch: error
+          merge-multiple: true
+          path: output
+      - name: Publish the attested archive for the existing tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="output/DeffronConnect-${GITHUB_REF_NAME#v}-Windows-x64.zip"
+          test -s "$archive"
+          source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME"
+          notes="The Windows x64 archive contains the client, its matching service and checksums. Supply **sing-box** separately. TUN requires **Wintun**. The optional DPI kit is distributed separately.
+
+          [Installation and upgrade instructions]($source_url/README.md#windows-download) · [Verify the archive]($source_url/windows/docs/component-integrity.md#github-build-provenance)"
+          gh release create "$GITHUB_REF_NAME" "$archive" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "Deffron Connect $GITHUB_REF_NAME for Windows" \
+            --notes "$notes" --generate-notes
