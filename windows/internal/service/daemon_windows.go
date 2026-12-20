@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"myvpn/internal/dpi"
 	"myvpn/internal/engine"
+	"myvpn/internal/integrity"
 	"myvpn/internal/killswitch"
 	"myvpn/internal/netguard"
 )
@@ -20,7 +22,6 @@ import (
 // execute files or read recovery instructions from the portable UI directory.
 type Daemon struct {
 	guard      engine.SessionGuard
-	corePath   string
 	owner      string
 	runtimeDir string
 	runner     *engine.Runner
@@ -35,9 +36,8 @@ func newDaemon(root, owner string) *Daemon {
 	runtimeDir := filepath.Join(root, "runtime")
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Daemon{
-		guard:    &killswitch.Guard{},
-		corePath: filepath.Join(root, "bin", "sing-box.exe"),
-		owner:    owner, runtimeDir: runtimeDir, ctx: ctx, cancel: cancel,
+		guard: &killswitch.Guard{},
+		owner: owner, runtimeDir: runtimeDir, ctx: ctx, cancel: cancel,
 		quitCh:    make(chan struct{}, 1),
 		runner:    engine.NewRunner(filepath.Join(root, "bin", "sing-box.exe"), runtimeDir, nil),
 		dpiRunner: dpi.NewRunner(filepath.Join(root, "bin", "zapret"), runtimeDir),
@@ -108,9 +108,7 @@ func (d *Daemon) dispatch(ctx context.Context, req request) (response, error) {
 		if err == nil {
 			// Both the allowlisted image path and runtime directory belong
 			// to this protected deployment. They are never taken from IPC.
-			result.PID, err = engine.StartGuarded(d.guard, req.Core.Settings, d.corePath, func() (int, error) {
-				return d.runner.StartValidated(cfg)
-			})
+			result.PID, err = d.runner.StartValidated(cfg, req.Core.Settings, d.guard)
 		}
 		active := d.guard.Active()
 		result.KillSwitchActive = &active
@@ -142,6 +140,11 @@ func (d *Daemon) dispatch(ctx context.Context, req request) (response, error) {
 		}
 	default:
 		return result, errors.New("неизвестная команда службы")
+	}
+	var failure *integrity.Failure
+	if errors.As(err, &failure) {
+		// The portable kit and the protected deployment can differ.
+		return result, fmt.Errorf("Не прошла проверка файлов установленной службы: %w", err)
 	}
 	return result, err
 }

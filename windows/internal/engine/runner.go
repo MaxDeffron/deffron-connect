@@ -18,6 +18,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
 )
 
@@ -27,6 +28,7 @@ const createNoWindowFlag = 0x08000000
 type Runner struct {
 	mu         sync.Mutex
 	binPath    string
+	hold       func(bool) (func(), error)
 	workDir    string
 	cmd        *exec.Cmd
 	doneCh     chan struct{}
@@ -49,7 +51,16 @@ type Runner struct {
 
 func NewRunner(binPath, workDir string, onExit func(err error)) *Runner {
 	return &Runner{
-		binPath:     binPath,
+		binPath: binPath,
+		hold: func(tun bool) (func(), error) {
+			if !filepath.IsAbs(binPath) || filepath.Clean(binPath) != binPath || !strings.EqualFold(filepath.Base(binPath), "sing-box.exe") {
+				return nil, errors.New("Недопустимое имя ядра VPN")
+			}
+			if tun {
+				return integrity.Hold(filepath.Dir(binPath), integrity.Core, integrity.Tunnel)
+			}
+			return integrity.Hold(filepath.Dir(binPath), integrity.Core)
+		},
 		workDir:     workDir,
 		maxLogLines: 400,
 		onExit:      onExit,
@@ -67,6 +78,15 @@ func (r *Runner) SingBoxVersion() string {
 	if prev := r.versionFile; prev != nil && prev.Size() == info.Size() && prev.ModTime().Equal(info.ModTime()) && os.SameFile(prev, info) {
 		return r.version
 	}
+	release, err := r.hold(false)
+	if err != nil {
+		var failure *integrity.Failure
+		if errors.As(err, &failure) && failure.State == "changed" {
+			r.versionFile, r.version = info, "не проверен"
+		}
+		return "не проверен"
+	}
+	defer release()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	out, err := runProbe(ctx, func() ([]byte, error) {
@@ -107,6 +127,11 @@ func (r *Runner) ValidateConfig(configBytes []byte) error {
 }
 
 func (r *Runner) validateConfig(configBytes []byte, timeout time.Duration) error {
+	release, err := r.hold(false)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := os.MkdirAll(r.workDir, 0o755); err != nil {
 		return err
 	}
@@ -133,7 +158,22 @@ func (r *Runner) validateConfig(configBytes []byte, timeout time.Duration) error
 // StartValidated replaces the core under the caller's operation lock.
 // ValidateConfig must succeed on these bytes before the caller updates
 // the session guard. A validation failure leaves both old resources intact.
-func (r *Runner) StartValidated(configBytes []byte) (int, error) {
+func (r *Runner) StartValidated(configBytes []byte, settings model.AppSettings, guard SessionGuard) (int, error) {
+	release, err := r.hold(settings.Mode == model.ModeTUN || settings.Mode == model.ModeTUNAndProxy)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
+	if guard != nil {
+		return StartGuarded(guard, settings, r.binPath, func() (int, error) { return r.start(configBytes) })
+	}
+	if settings.ProtectTunnel() {
+		return 0, errors.New("Защита Kill Switch недоступна")
+	}
+	return r.start(configBytes)
+}
+
+func (r *Runner) start(configBytes []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 

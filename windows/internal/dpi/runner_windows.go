@@ -50,6 +50,12 @@ func (r *Runner) IsAvailable() bool {
 func (r *Runner) Start(spec LaunchSpec) (int, error) {
 	r.opMu.Lock()
 	defer r.opMu.Unlock()
+	release, err := HoldKit(r.zapretRoot, spec.PresetID)
+	if err != nil {
+		r.setError(err.Error())
+		return 0, err
+	}
+	defer release()
 	if spec.PhysicalIfIdx <= 0 {
 		spec.PhysicalIfIdx = DetectPhysicalInterfaceIndex()
 	}

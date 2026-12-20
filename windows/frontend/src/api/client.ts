@@ -33,8 +33,14 @@ function enqueueSettingsOp<T>(fn: () => Promise<T>): Promise<T> {
   return next;
 }
 
+export interface ComponentCheck {
+  group: 'core' | 'tun' | 'service' | 'dpi';
+  state: 'verified' | 'missing' | 'changed' | 'locked' | 'unreadable' | 'unsafe' | 'unverified' | 'optional';
+  file?: string;
+}
+
 export interface ConfigCheck {
-  result: 'ok' | 'empty' | 'missing' | 'dns' | 'ports' | 'generation' | 'checker';
+  result: 'ok' | 'empty' | 'missing' | 'dns' | 'ports' | 'generation' | 'checker' | 'integrity';
   routes: number;
   dns: number;
 }
@@ -119,6 +125,7 @@ export const api = {
       body: JSON.stringify({ dry_run: dryRun }),
     }),
 
+  checkComponents: () => reqJSON<ComponentCheck[]>('/api/components'),
   getDebugBundle: () => reqJSON<{ bundle: string }>(`/api/debug-bundle?lang=${getLocale()}`),
   checkConfig: () => reqJSON<ConfigCheck>('/api/check-config', { method: 'POST' }),
 

@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
+	"myvpn/internal/testkit"
 )
 
 // Run the actual Windows process matcher and HTTP CONNECT routing on loopback.
@@ -118,13 +120,7 @@ func checkDashboardProxyRoute(t *testing.T, dashboard bool) {
 
 func runLoopbackCore(t *testing.T, cfg any) {
 	t.Helper()
-	core, err := filepath.Abs("../../bin/sing-box.exe")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(core); os.IsNotExist(err) {
-		t.Skip("requires the Windows sing-box binary")
-	}
+	core := filepath.Join(testkit.Runtime(t, integrity.Core), "sing-box.exe")
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)

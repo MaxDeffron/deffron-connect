@@ -15,6 +15,8 @@ try {
     if (Test-Path -LiteralPath $resource) {
         throw "Move the existing $resource out of the project before building."
     }
+    # The integration tests may launch the external core if one is present.
+    $runtime = @(& "$PSScriptRoot\Test-Runtime.ps1" -AllowAbsentGroups)
     Push-Location frontend
     try {
         if (!(Test-Path node_modules)) { Invoke-CheckedProgram npm.cmd ci --no-audit --no-fund }
@@ -31,9 +33,11 @@ try {
     $bin = Join-Path $output 'bin'
     New-Item -ItemType Directory -Path $bin | Out-Null
     Invoke-CheckedProgram go build -trimpath -ldflags '-s -w' -o "$bin\myvpn-service.exe" ./cmd/myvpn-service
+    $helperHash = (Get-FileHash -LiteralPath "$bin\myvpn-service.exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+    $desktopFlags = "-s -w -H windowsgui -X myvpn/internal/integrity.helperSHA256=$helperHash"
     try {
         Invoke-CheckedProgram go run ./cmd/gen-syso -ico build/windows/DeffronConnect.ico -o $resource
-        Invoke-CheckedProgram go build -tags 'desktop,production' -trimpath -ldflags '-s -w -H windowsgui' -o "$output\DeffronConnect.exe" .
+        Invoke-CheckedProgram go build -tags 'desktop,production' -trimpath -ldflags $desktopFlags -o "$output\DeffronConnect.exe" .
     } finally {
         if (Test-Path -LiteralPath $resource) { Remove-Item -LiteralPath $resource }
     }
@@ -44,16 +48,25 @@ try {
         throw "Windows version information does not match the frontend release $version."
     }
 
-    foreach ($name in 'sing-box.exe', 'sing-box-LICENSE.txt', 'wintun.dll') {
-        if (Test-Path -LiteralPath "bin\$name" -PathType Leaf) {
-            Copy-Item -LiteralPath "bin\$name" -Destination $bin
-        }
+    foreach ($entry in $runtime) {
+        $to = Join-Path $bin $entry.File
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($to)) | Out-Null
+        Copy-Item -LiteralPath (Join-Path 'bin' $entry.File) -Destination $to
     }
-    if (Test-Path -LiteralPath 'bin\zapret\bin\winws.exe' -PathType Leaf) {
-        Copy-Item -LiteralPath 'bin\zapret' -Destination $bin -Recurse
+    if (Test-Path -LiteralPath 'bin\sing-box-LICENSE.txt' -PathType Leaf) {
+        Copy-Item -LiteralPath 'bin\sing-box-LICENSE.txt' -Destination $bin
     }
+    $copied = @(& "$PSScriptRoot\Test-Runtime.ps1" -BinDirectory $bin -AllowAbsentGroups)
+    if ($copied.Count -ne $runtime.Count) { throw 'Runtime package changed during build.' }
+    Copy-Item -LiteralPath 'internal\integrity\runtime.sha256' -Destination $output
+    $sums = foreach ($file in 'DeffronConnect.exe', 'bin/myvpn-service.exe', 'runtime.sha256') {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $output $file) -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($file -eq 'bin/myvpn-service.exe' -and $hash -ne $helperHash) { throw 'Helper changed during build.' }
+        "$hash  $file"
+    }
+    Set-Content -LiteralPath "$output\SHA256SUMS.txt" -Value $sums -Encoding ASCII
     if (!(Test-Path -LiteralPath "$bin\sing-box.exe")) {
-        Write-Warning "Add sing-box.exe to $bin before connecting."
+        Write-Warning "Add the pinned sing-box.exe to $bin before connecting."
     }
     Write-Output "Built $output\DeffronConnect.exe"
 } finally { Pop-Location }

@@ -581,6 +581,17 @@ tbody tr.row-selected { background: var(--accent-soft); color: var(--accent-soft
 .tools-dialog.compact { width: min(430px, 90vw); }
 .tools-dialog p { line-height: 1.55; margin: 0; }
 .tools-dialog .btn { flex-shrink: 0; }
-.tools-dialog .textarea { min-height: 150px; height: 42vh; resize: none; }
+.tools-dialog .textarea { min-height: 92px; height: 31vh; resize: none; }
+.kit-check { padding: 10px 12px; }
+.kit-results { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 24px; margin-top: 6px; }
+.kit-item {
+  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 3px 8px;
+  padding: 6px 0; border-top: 1px solid var(--border-subtle);
+}
+.kit-item strong { color: var(--danger); font-size: 12px; }
+.kit-item[data-state="verified"] strong { color: var(--success); }
+.kit-item[data-state="optional"] strong { color: var(--text-muted); }
+.kit-item[data-state="locked"] strong { color: var(--warning); }
+.kit-item code { grid-column: 1 / -1; color: var(--text-secondary); font-size: 11px; overflow-wrap: anywhere; }
 .check-panel { padding: 12px; }
 .check-panel .text-sub { margin-top: 4px; line-height: 1.4; }

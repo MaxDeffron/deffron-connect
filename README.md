@@ -1,6 +1,6 @@
 # Deffron Connect
 
-**Desktop VPN client** · Windows v1.3.0 · macOS v1.2.1 · [MaxDeffron](https://github.com/MaxDeffron)
+**Desktop VPN client** · Windows v1.3.1 · macOS v1.2.1 · [MaxDeffron](https://github.com/MaxDeffron)
 
 Import a subscription or server link, choose a server, and decide which applications and destinations use the tunnel. Deffron Connect generates the routing configuration locally and runs it with [sing-box](https://github.com/SagerNet/sing-box). Bring your own servers or subscription.
 
@@ -26,7 +26,13 @@ Both previews use synthetic profiles. View the [Windows](windows/docs/) and [mac
 - **Platform integration** — The [Windows client](windows/) includes a background service, tray controls and optional DPI rules. The [macOS client](macos/) uses a launch daemon.
 - **Offline testing** — The [emulator](emulator/) checks routing decisions against synthetic traffic. Playwright tests both frontends with mocked backend responses.
 
-## Windows 1.3.0
+## Windows 1.3.1
+
+### Component checks
+
+Open **Diagnostics → App files** to check the portable core, TUN library, service helper and optional DPI kit. The report names the first affected file in each group. The desktop checks its matching helper before requesting elevation. The Windows service independently checks the runtime files in its protected directory before launch.
+
+The [verification guide](windows/docs/component-integrity.md) covers offline checks, build provenance and testing with endpoint protection enabled. File hashes identify the expected build. Antivirus products can still block an exact match.
 
 ### Connection protection
 
@@ -65,7 +71,7 @@ By default, repeated connection errors on the active outbound trigger two HTTPS 
 ## Upgrading on Windows
 
 1. Keep a private backup of `data/`. Fully quit the previous client, including the tray. If you use the legacy `MyVPNService` or its startup entry, manage them through the original installation before upgrading. This version leaves legacy registrations alone. Avoid running two clients on the same local ports.
-2. Keep `DeffronConnect.exe` and its matching `bin/` together in a folder only you can modify. Run the desktop client normally. Confirm UAC only for a trusted build. The service installer copies the helper, core and optional DPI kit into a protected directory under Program Files. It does not verify vendor signatures.
+2. Keep `DeffronConnect.exe` and its matching `bin/` together in a folder only you can modify. Run the desktop client normally. Confirm UAC only for a trusted build. The service installer copies the matching helper, core and verified optional components into a protected directory under Program Files. Keep the old service until the new files have passed verification.
 3. Use **Settings → Install service** for TUN or DPI, or approve the prompt on first use. Protected TUN always uses this service, even from an elevated desktop. `DeffronConnectService` uses an owner-restricted local named pipe and builds its own configuration. It uses `deffron-tun` and refuses external node plugins.
 4. The service is tied to one Windows account and installation path. Disconnect and use **Reinstall** after updating the helper, core or DPI kit in place. To move the portable app, uninstall its service from the original location first.
 
@@ -97,7 +103,7 @@ cd windows
 
 The first build writes `dist\DeffronConnect\DeffronConnect.exe` and its `bin` directory. Rebuilds use a new directory to preserve existing installations. The client also builds without the external core, but connecting requires it.
 
-Optional DPI support expects a compatible local Zapret kit under `windows/bin/zapret/` with `bin/winws.exe`, its dependencies, `lists/` and `strategies/*.bat`. The build copies that directory if present. Use a clean kit without personal lists.
+For DPI support, provide the matching Zapret kit under `windows/bin/zapret/`. The build copies only the files in [runtime.sha256](windows/internal/integrity/runtime.sha256) and the sing-box license if present. It generates user lists separately at runtime. A partial or changed kit fails the package check. Updating a pinned dependency requires reviewing its source and digest and rebuilding the client and service.
 
 ### macOS
 

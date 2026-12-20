@@ -6,7 +6,10 @@ import (
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+
+	"myvpn/internal/integrity"
 )
 
 var presetName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _()+.-]{0,127}$`)
@@ -14,6 +17,25 @@ var presetName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9 _()+.-]{0,127}$`)
 func ValidPresetID(id string) bool {
 	return presetName.MatchString(id) && !strings.HasPrefix(strings.ToLower(id), "service") &&
 		!strings.HasSuffix(id, ".") && id == strings.TrimSpace(id) && filepath.IsLocal(id) && filepath.IsLocal(id+".bat")
+}
+
+func shippedPreset(preset string) bool {
+	return slices.ContainsFunc(integrity.Files(integrity.DPI), func(f string) bool {
+		return strings.EqualFold(f, "zapret/strategies/"+preset+".bat")
+	})
+}
+
+// HoldKit checks the exact kit containing the selected strategy. It is used
+// independently by the preflight and by the process that launches winws.
+func HoldKit(root, preset string) (func(), error) {
+	if preset == "" {
+		preset = "general"
+	}
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root || !strings.EqualFold(filepath.Base(root), "zapret") ||
+		!ValidPresetID(preset) || !shippedPreset(preset) {
+		return nil, errors.New("Неизвестная стратегия DPI")
+	}
+	return integrity.Hold(filepath.Dir(root), integrity.DPI)
 }
 
 func ValidateLaunchSpec(s LaunchSpec) error {

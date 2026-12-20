@@ -18,6 +18,7 @@ import (
 
 	"myvpn/internal/configgen"
 	"myvpn/internal/dpi"
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
 )
 
@@ -132,12 +133,13 @@ func TestServiceIdentityRejectsOtherInstallations(t *testing.T) {
 
 func TestStageFilesOnlyCopiesApprovedKit(t *testing.T) {
 	src, dst := t.TempDir(), filepath.Join(t.TempDir(), "staged kit")
-	for _, rel := range []string{
-		serviceBinary, "sing-box.exe", "wintun.dll", "maintenance.exe", "ipc.token",
-		`zapret\bin\winws.exe`, `zapret\bin\WinDivert64.sys`, `zapret\bin\other.exe`,
-		`zapret\strategies\general (ALT13).bat`, `zapret\strategies\service.bat`,
-		`zapret\lists\ipset-all.base.txt`, `zapret\lists\list-general-user.txt`,
-	} {
+	groups := []integrity.Group{integrity.Core, integrity.Tunnel, integrity.DPI}
+	approved := []string{serviceBinary}
+	for _, g := range groups {
+		approved = append(approved, integrity.Files(g)...)
+	}
+	forbidden := []string{"maintenance.exe", "ipc.token", "zapret/bin/other.exe", "zapret/bin/other.bin", "zapret/strategies/general (NEW).bat", "zapret/lists/list-general-user.txt"}
+	for _, rel := range append(approved, forbidden...) {
 		name := filepath.Join(src, rel)
 		if err := os.MkdirAll(filepath.Dir(name), 0700); err != nil {
 			t.Fatal(err)
@@ -146,15 +148,15 @@ func TestStageFilesOnlyCopiesApprovedKit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := stageFiles(src, dst); err != nil {
+	if err := stageFiles(src, dst, groups...); err != nil {
 		t.Fatal(err)
 	}
-	for _, rel := range []string{serviceBinary, "sing-box.exe", "wintun.dll", `zapret\bin\winws.exe`, `zapret\bin\WinDivert64.sys`, `zapret\strategies\general (ALT13).bat`, `zapret\lists\ipset-all.base.txt`} {
+	for _, rel := range approved {
 		if _, err := os.Stat(filepath.Join(dst, rel)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, rel := range []string{"maintenance.exe", "ipc.token", `zapret\bin\other.exe`, `zapret\strategies\service.bat`, `zapret\lists\list-general-user.txt`} {
+	for _, rel := range forbidden {
 		if _, err := os.Stat(filepath.Join(dst, rel)); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("copied unexpected file %s", rel)
 		}
@@ -354,5 +356,50 @@ func TestConcurrentSyntheticPipeListener(t *testing.T) {
 	case <-d.quitCh:
 	case <-ctx.Done():
 		t.Fatal("pending accept did not stop")
+	}
+}
+
+func TestServiceManagementRights(t *testing.T) {
+	for _, op := range []string{"set-auto", "set-manual", "install", "install-auto", "uninstall"} {
+		rights := managementAccess(op)
+		if rights == 0 || rights&windows.WRITE_OWNER != 0 ||
+			(rights&windows.DELETE != 0) != (op == "uninstall") ||
+			(rights&windows.WRITE_DAC != 0) != strings.HasPrefix(op, "install") ||
+			strings.HasPrefix(op, "set-") && rights&(windows.SERVICE_STOP|windows.SERVICE_START) != 0 {
+			t.Errorf("%s requested %#x", op, rights)
+		}
+	}
+	if managementAccess("unknown") != 0 {
+		t.Fatal("unknown operation has rights")
+	}
+}
+
+func TestMismatchedHelperBeforeSCMOrElevation(t *testing.T) {
+	dir := t.TempDir()
+	client := NewClient(filepath.Join(dir, "data"))
+	if err := os.MkdirAll(filepath.Dir(client.serviceExe), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(client.serviceExe, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var failure *integrity.Failure
+	err := client.EnsureReady(t.Context(), client.serviceExe, false)
+	if !errors.As(err, &failure) || failure.Group != integrity.Service {
+		t.Fatalf("unexpected helper check: %v", err)
+	}
+	if _, err := holdHelper(filepath.Join(dir, "another.exe")); !errors.Is(err, errOtherInstall) {
+		t.Fatal(err)
+	}
+}
+
+func TestAbsentProtectedKitNamesServiceWithoutLeakingInstallPath(t *testing.T) {
+	root := t.TempDir()
+	d := newDaemon(root, "fixture")
+	defer d.cancel()
+	_, err := d.dispatch(t.Context(), request{Command: "dpi/start", DPI: &dpi.LaunchSpec{PresetID: "general"}})
+	var f *integrity.Failure
+	if !errors.As(err, &f) || f.Group != integrity.DPI || !strings.Contains(err.Error(), "установленной службы") || strings.Contains(err.Error(), root) {
+		t.Fatalf("service failure: %v", err)
 	}
 }

@@ -421,7 +421,7 @@ export const App: React.FC = () => {
               OpenVPN: {status.openvpn.adapter_up ? status.openvpn.interface_name : t('Ожидание')}
             </span>
           )}
-          <span className="mono">{status.sing_box_version}</span>
+          <span className="mono">{localizeError(status.sing_box_version || '')}</span>
         </div>
       </footer>
 

@@ -1,6 +1,6 @@
-import React, { useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useI18n } from '../i18n';
-import { api, ConfigCheck } from '../api/client';
+import { api, ComponentCheck, ConfigCheck } from '../api/client';
 import { APP_VERSION, BRAND_CONFIG } from '../brand/brandConfig';
 import { IconCheck, IconCopy, IconLifeBuoy, IconRefresh, IconTerminal } from './Icons';
 
@@ -51,7 +51,20 @@ export function ResetDialog({ onClose, onConfirm, killSwitchActive }: { killSwit
   );
 }
 
+const groups = { core: 'Ядро VPN', tun: 'Библиотека TUN', service: 'Файл службы', dpi: 'Модуль DPI' } as const;
+const states = {
+  verified: 'Проверено',
+  missing: 'Нет файла',
+  changed: 'Хеш не совпал',
+  locked: 'Файл занят',
+  unreadable: 'Ошибка чтения',
+  unsafe: 'Недопустимый путь',
+  unverified: 'Нет эталонного хеша',
+  optional: 'Не установлен',
+} as const;
+
 const resultLabels = {
+  integrity: 'Сначала проверьте файлы ядра VPN.',
   ok: 'Конфигурация прошла проверку',
   empty: 'Добавьте сервер во вкладке «Подписки».',
   missing: 'Ядро sing-box не найдено. Проверьте файлы приложения.',
@@ -67,9 +80,23 @@ export function DebugModal({ bundle, onClose }: { bundle: string; onClose: () =>
   const [check, setCheck] = useState<ConfigCheck | null>(null);
   const [copy, setCopy] = useState<'idle' | 'done' | 'failed'>('idle');
   const [failed, setFailed] = useState(false);
+  const [components, setComponents] = useState<ComponentCheck[] | null>(null);
+  const [scan, setScan] = useState(0);
+  useEffect(() => {
+    let current = true;
+    api.checkComponents().then(result => {
+      if (current) setComponents(result);
+    }).catch(() => {
+      if (current) setComponents([]);
+    });
+    return () => { current = false; };
+  }, [scan]);
+
   const title = t('Диагностический отчёт');
   const summary = check ? `check=${check.result} routes=${check.routes} dns=${check.dns}\n` : '';
-  const report = `${BRAND_CONFIG.name} ${APP_VERSION}\n${summary}\n${bundle}`;
+  const files = components?.map(({ group, state, file }) =>
+    `${group}=${state}${file ? ' ' + file : ''}`).join('\n');
+  const report = `${BRAND_CONFIG.name} ${APP_VERSION}\n${summary}${files || 'components=unavailable'}\n\n${bundle}`;
 
   const runCheck = async () => {
     setChecking(true);
@@ -104,6 +131,28 @@ export function DebugModal({ bundle, onClose }: { bundle: string; onClose: () =>
         <div className="panel-title row"><IconTerminal size={16} />{title}</div>
         <button className="btn btn-sm" onClick={onClose}>{t('Закрыть')}</button>
       </div>
+      <section className="panel-subtle kit-check" aria-label={t('Файлы приложения')}>
+        <div className="between">
+          <strong>{t('Файлы приложения')} <span className="text-sub">· SHA-256</span></strong>
+          <button className="btn btn-sm" disabled={!components || checking} onClick={() => {
+            setComponents(null);
+            setCopy('idle');
+            setCheck(null);
+            setFailed(false);
+            setScan(n => n + 1);
+          }}><IconRefresh size={13} />{t('Проверить заново')}</button>
+        </div>
+        <div className="kit-results" role="status" aria-busy={!components}>
+          {!components ? t('Проверяем…') : !components.length ? t('Ошибка диагностики')
+            : components.map(({ group, state, file }) => (
+              <div className="kit-item" key={group} data-state={state}>
+                <span>{t(groups[group])}</span>
+                <strong>{t(states[state])}</strong>
+                {file && <code title={file}>{file}</code>}
+              </div>
+            ))}
+        </div>
+      </section>
       <div className="panel-subtle between check-panel">
         <div role="status" aria-live="polite">
           <div className="row" style={{ color: failed || (check && check.result !== 'ok') ? 'var(--danger)' : check ? 'var(--success)' : undefined }}>
@@ -117,7 +166,7 @@ export function DebugModal({ bundle, onClose }: { bundle: string; onClose: () =>
               : t('sing-box проверит сохранённые настройки без подключения к VPN.')}
           </div>
         </div>
-        <button className="btn btn-primary" onClick={runCheck} disabled={checking}>
+        <button className="btn btn-primary" onClick={runCheck} disabled={checking || !components}>
           <IconRefresh size={13} />{t('Проверить конфигурацию')}
         </button>
       </div>
@@ -126,9 +175,9 @@ export function DebugModal({ bundle, onClose }: { bundle: string; onClose: () =>
         <span className="text-sub" role="status">
           {copy === 'done' ? t('Диагностика скопирована в буфер обмена')
             : copy === 'failed' ? t('Не удалось скопировать. Выделите текст отчёта вручную.')
-              : t('Секреты и пути скрыты. Перед отправкой просмотрите отчёт.')}
+              : t('Секреты и личные пути скрыты. Перед отправкой просмотрите отчёт.')}
         </span>
-        <button className="btn" onClick={copyReport} disabled={checking}>
+        <button className="btn" onClick={copyReport} disabled={checking || !components}>
           <IconCopy size={13} />{t('Скопировать')}
         </button>
       </div>

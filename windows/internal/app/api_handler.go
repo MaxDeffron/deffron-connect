@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"path/filepath"
 	"strings"
 
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
 	"myvpn/internal/netguard"
 )
@@ -39,6 +41,10 @@ func buildAPIMux(ctrl *Controller, onCopyClipboard func(text string) error, dial
 	registerPerAppRoutes(mux, dialogs)
 	registerRulesRoutes(mux, ctrl)
 	mux.HandleFunc("POST /api/check-config", ctrl.handleConfigCheck)
+	mux.HandleFunc("GET /api/components", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, integrity.Scan(filepath.Dir(ctrl.singBoxExe)))
+	})
 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, ctrl.Status(r.Context()))

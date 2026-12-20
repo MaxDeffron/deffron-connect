@@ -1,9 +1,12 @@
 package dpi
 
 import (
+	"errors"
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"myvpn/internal/integrity"
 )
 
 func TestRejectUnsafeLaunchParameters(t *testing.T) {
@@ -38,5 +41,18 @@ func TestIdleDPIStopDoesNotTouchOtherRunner(t *testing.T) {
 	idle := NewRunner(t.TempDir(), t.TempDir())
 	if err := idle.Stop(); err != nil || other.cmd != sentinel || len(idle.RecentLogs()) != 0 {
 		t.Fatal("idle stop changed process state")
+	}
+}
+
+func TestRunnerChecksKitBeforeReplacingChild(t *testing.T) {
+	r := NewRunner(filepath.Join(t.TempDir(), "zapret"), t.TempDir())
+	sentinel := &exec.Cmd{}
+	r.cmd = sentinel
+	var f *integrity.Failure
+	if _, err := r.Start(LaunchSpec{PresetID: "general"}); !errors.As(err, &f) || f.File != "zapret/bin/winws.exe" || r.cmd != sentinel {
+		t.Fatalf("incomplete DPI kit: %v", err)
+	}
+	if _, err := r.Start(LaunchSpec{PresetID: "unlisted"}); err == nil || errors.As(err, &f) || r.cmd != sentinel {
+		t.Fatalf("unlisted preset: %v", err)
 	}
 }

@@ -247,3 +247,32 @@ func TestOpenVPNIdentityAndLUID(t *testing.T) {
 	f.check(t, r, true)
 	f.check(t, rulesFor(t, s, fakeHost()), false)
 }
+
+// A background update process has the same outbound policy as any other
+// client. Never grant it a blanket direct route or override another filter.
+func TestBackgroundUpdatesAndThirdPartyFirewall(t *testing.T) {
+	for _, mode := range []model.TunnelMode{model.ModeTUN, model.ModeTUNAndProxy} {
+		s := model.DefaultSettings()
+		s.Mode = mode
+		rules := rulesFor(t, s, fakeHost())
+		for _, r := range rules {
+			if r.Action == wf.ActionPermit && r.HardAction || r.Persistent || r.BootTime {
+				t.Fatalf("unexpected filter: %s", r.Name)
+			}
+		}
+		for _, tc := range []struct{ local, tun, remote string }{
+			{"192.168.1.5", "172.20.0.1", "203.0.113.80"},
+			{"fd00::5", "fdfe:dcba:9875::1", "2001:db8::80"},
+		} {
+			for _, app := range []string{`c:\fixtures\security-updater.exe`, `c:\fixtures\browser.exe`} {
+				f := flow{wf.FieldALEAppID: app, wf.FieldIPRemoteAddress: netip.MustParseAddr(tc.remote), wf.FieldIPRemotePort: uint16(443), wf.FieldIPProtocol: wf.IPProtoTCP}
+				f[wf.FieldIPLocalAddress] = netip.MustParseAddr(tc.tun)
+				f[wf.FieldInterfaceType] = virtualInterface
+				f.check(t, rules, true)
+				f[wf.FieldIPLocalAddress] = netip.MustParseAddr(tc.local)
+				f[wf.FieldInterfaceType] = uint32(windows.IF_TYPE_ETHERNET_CSMACD)
+				f.check(t, rules, false)
+			}
+		}
+	}
+}

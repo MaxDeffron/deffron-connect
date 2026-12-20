@@ -129,6 +129,21 @@ func startService(s *mgr.Service) error {
 	return waitForState(s, svc.Running)
 }
 
+// Request only what the given management operation needs on an existing
+// service. Non-elevated desktop calls use the separate owner ACL.
+func managementAccess(command string) uint32 {
+	access := uint32(windows.SERVICE_QUERY_CONFIG | windows.SERVICE_QUERY_STATUS)
+	switch command {
+	case "uninstall":
+		return access | windows.SERVICE_STOP | windows.DELETE
+	case "install", "install-auto":
+		return access | windows.SERVICE_CHANGE_CONFIG | windows.SERVICE_START | windows.SERVICE_STOP | windows.WRITE_DAC
+	case "set-auto", "set-manual":
+		return access | windows.SERVICE_CHANGE_CONFIG
+	}
+	return 0
+}
+
 // Management runs in the elevated helper. The legacy service and another
 // installation's registration are never stopped, replaced or removed.
 func ManageService(exe, command, callerPID string) error {
@@ -138,7 +153,12 @@ func ManageService(exe, command, callerPID string) error {
 		return errors.New("неизвестная команда службы")
 	}
 	if !IsCurrentProcessAdmin() {
-		return RunElevatedServiceCommand(exe, command)
+		// A manually invoked helper can only elevate its own running image.
+		self, err := os.Executable()
+		if err != nil || !strings.EqualFold(self, exe) {
+			return errOtherInstall
+		}
+		return elevateHelper(self, command)
 	}
 	sid, err := desktopSID(exe, callerPID)
 	if err != nil {
@@ -152,12 +172,18 @@ func ManageService(exe, command, callerPID string) error {
 	if command == "install-auto" || command == "set-auto" {
 		startType = mgr.StartAutomatic
 	}
-	m, err := mgr.Connect()
+	access := uint32(windows.SC_MANAGER_CONNECT)
+	if command == "install" || command == "install-auto" {
+		access |= windows.SC_MANAGER_CREATE_SERVICE
+	}
+	handle, err := windows.OpenSCManager(nil, nil, access)
 	if err != nil {
 		return err
 	}
+	m := &mgr.Mgr{Handle: handle}
 	defer m.Disconnect()
-	s, err := m.OpenService(WindowsServiceName)
+	name, _ := windows.UTF16PtrFromString(WindowsServiceName)
+	serviceHandle, err := windows.OpenService(handle, name, managementAccess(command))
 	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 		if command == "install" || command == "install-auto" {
 			return id.create(m, startType)
@@ -167,6 +193,7 @@ func ManageService(exe, command, callerPID string) error {
 	if err != nil {
 		return err
 	}
+	s := &mgr.Service{Name: WindowsServiceName, Handle: serviceHandle}
 	defer s.Close()
 	cfg, err := s.Config()
 	if err != nil {

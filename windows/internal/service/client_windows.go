@@ -17,6 +17,7 @@ import (
 
 	"myvpn/internal/configgen"
 	"myvpn/internal/dpi"
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
 	"myvpn/internal/netguard"
 )
@@ -152,6 +153,11 @@ func (c *Client) EnsureReady(ctx context.Context, serviceExePath string, autosta
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	release, err := holdHelper(serviceExePath)
+	if err != nil {
+		return err
+	}
+	defer release()
 	s, installed, err := openOwnedService(c.serviceExe, windows.SERVICE_START)
 	switch {
 	case errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST):
@@ -159,7 +165,7 @@ func (c *Client) EnsureReady(ctx context.Context, serviceExePath string, autosta
 		if autostart {
 			cmd = "install-auto"
 		}
-		if err := RunElevatedServiceCommand(serviceExePath, cmd); err != nil {
+		if err := elevateHelper(serviceExePath, cmd); err != nil {
 			return err
 		}
 	case err != nil:
@@ -246,6 +252,13 @@ func QueryOSServiceStatus() model.ServiceStatus {
 	return st
 }
 
+func holdHelper(exe string) (func(), error) {
+	if !filepath.IsAbs(exe) || !strings.EqualFold(filepath.Base(exe), serviceBinary) || filepath.Clean(exe) != exe {
+		return nil, errOtherInstall
+	}
+	return integrity.Hold(filepath.Dir(exe), integrity.Service)
+}
+
 // RunElevatedServiceCommand вызывает стандартное окно UAC (ShellExecuteExW "runas") ровно 1 раз для install/uninstall.
 func RunElevatedServiceCommand(serviceExePath, subcommand string) error {
 	switch subcommand {
@@ -253,9 +266,16 @@ func RunElevatedServiceCommand(serviceExePath, subcommand string) error {
 	default:
 		return errors.New("неверная команда службы")
 	}
-	if _, err := os.Stat(serviceExePath); err != nil {
-		return fmt.Errorf("файл службы не найден: %s", serviceExePath)
+	release, err := holdHelper(serviceExePath)
+	if err != nil {
+		return err
 	}
+	defer release()
+	return elevateHelper(serviceExePath, subcommand)
+}
+
+// Called only by the verified desktop path or the running helper itself.
+func elevateHelper(serviceExePath, subcommand string) error {
 	verb, _ := syscall.UTF16PtrFromString("runas")
 	file, _ := syscall.UTF16PtrFromString(serviceExePath)
 	params, _ := syscall.UTF16PtrFromString(fmt.Sprintf("%s %d", subcommand, os.Getpid()))

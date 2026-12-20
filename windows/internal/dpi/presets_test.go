@@ -5,20 +5,19 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"myvpn/internal/integrity"
+	"myvpn/internal/testkit"
 )
 
 func TestAllBundledZapretStrategiesParseCleanly(t *testing.T) {
-	zapretRoot := filepath.Join("..", "..", "bin", "zapret")
-	if _, err := os.Stat(filepath.Join(zapretRoot, "bin", "winws.exe")); err != nil {
-		t.Skipf("bin/zapret ещё не подготовлен: %v", err)
-	}
-
+	zapretRoot := filepath.Join(testkit.Runtime(t, integrity.DPI), "zapret")
 	presets, err := ListPresets(zapretRoot)
 	if err != nil {
 		t.Fatalf("ListPresets error: %v", err)
 	}
-	if len(presets) < 15 {
-		t.Fatalf("ожидалось не менее 15 стратегий Zapret, найдено %d", len(presets))
+	if len(presets) != 22 {
+		t.Fatalf("ожидалось 22 стратегии Zapret, найдено %d", len(presets))
 	}
 	if presets[0].ID != "general" {
 		t.Fatalf("первой стратегией должна идти 'general', получено %q", presets[0].ID)

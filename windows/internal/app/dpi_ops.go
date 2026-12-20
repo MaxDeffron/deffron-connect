@@ -84,6 +84,12 @@ func (c *Controller) ownsDPI() bool {
 }
 
 func (c *Controller) launchDPILocked(ctx context.Context, settings model.AppSettings) error {
+	// Catch an incomplete portable kit before DNS lookups or a UAC prompt.
+	release, err := dpi.HoldKit(c.zapretDir(), settings.DPI.Preset)
+	if err != nil {
+		return err
+	}
+	release()
 	spec, err := c.buildDPILaunchSpec(ctx, settings)
 	if err != nil {
 		return err

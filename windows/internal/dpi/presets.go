@@ -65,7 +65,7 @@ func ListPresets(zapretRoot string) ([]model.DPIPresetInfo, error) {
 			continue
 		}
 		id := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
-		if !ValidPresetID(id) {
+		if !ValidPresetID(id) || !shippedPreset(id) {
 			continue
 		}
 		raw, _ := os.ReadFile(filepath.Join(stratDir, e.Name()))
@@ -415,8 +415,8 @@ func parseStrategyBatArgs(batContent, binDir, listsDir, gameFilterMode string) (
 		return nil, fmt.Errorf("в файле стратегии не найдена команда запуска winws.exe")
 	}
 	expanded := strings.NewReplacer(
-		"%BIN%", ensureTrailingBackslash(binDir),
-		"%LISTS%", ensureTrailingBackslash(listsDir),
+		"%BIN%", ensureTrailingSeparator(binDir),
+		"%LISTS%", ensureTrailingSeparator(listsDir),
 		"%GameFilterTCP%", gfTCP,
 		"%GameFilterUDP%", gfUDP,
 		"%GameFilter%", gfAll,
@@ -458,10 +458,10 @@ func splitBatchArgs(s string) []string {
 	return args
 }
 
-func ensureTrailingBackslash(p string) string {
+func ensureTrailingSeparator(p string) string {
 	clean := filepath.Clean(p)
-	if !strings.HasSuffix(clean, `\`) {
-		clean += `\`
+	if !os.IsPathSeparator(clean[len(clean)-1]) {
+		clean += string(filepath.Separator)
 	}
 	return clean
 }

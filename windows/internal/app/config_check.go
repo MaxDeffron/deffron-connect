@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"myvpn/internal/configgen"
+	"myvpn/internal/integrity"
 )
 
 // Return only fixed result codes and counts. The profile and any checker output
@@ -51,7 +52,12 @@ func (c *Controller) checkSavedConfig() configCheck {
 	if info, err := os.Stat(c.singBoxExe); err != nil || !info.Mode().IsRegular() {
 		result.Result = "missing"
 	} else if err := c.localRunner.ValidateConfig(data); err != nil {
-		result.Result = "checker"
+		var f *integrity.Failure
+		if errors.As(err, &f) {
+			result.Result = "integrity"
+		} else {
+			result.Result = "checker"
+		}
 	}
 	return result
 }

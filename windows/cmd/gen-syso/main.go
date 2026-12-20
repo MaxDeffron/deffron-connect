@@ -8,7 +8,7 @@ import (
 	"os"
 )
 
-const desktopVersion = "1.3.0"
+const desktopVersion = "1.3.1"
 
 const winAppManifestXML = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">

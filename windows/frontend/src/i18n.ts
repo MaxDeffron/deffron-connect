@@ -46,6 +46,8 @@ export function localizeError(message: string): string {
   if (Object.prototype.hasOwnProperty.call(messages, message)) return translate.en(message as MessageKey);
   if (message.includes('\n')) return message.split('\n').map(localizeError).join('\n');
 
+  const component = 'Не пройдена проверка компонентов. Откройте диагностику.';
+  if (message.startsWith(component)) return translate.en(component) + message.slice(component.length);
   const http = message.match(/^сервер подписки вернул HTTP (\d+) \(профиль (.+)\)$/);
   if (http) return translate.en('сервер подписки вернул HTTP {code} (профиль {profile})', { code: http[1], profile: http[2] });
   const parse = message.match(/^не удалось распознать ни одного сервера \(последняя ошибка: (.+)\)$/);

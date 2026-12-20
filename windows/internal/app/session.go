@@ -10,6 +10,7 @@ import (
 
 	"myvpn/internal/configgen"
 	"myvpn/internal/dpi"
+	"myvpn/internal/engine"
 	"myvpn/internal/model"
 	"myvpn/internal/netguard"
 	"myvpn/internal/service"
@@ -28,7 +29,7 @@ type serviceClient interface {
 
 type coreRunner interface {
 	ValidateConfig([]byte) error
-	StartValidated([]byte) (int, error)
+	StartValidated([]byte, model.AppSettings, engine.SessionGuard) (int, error)
 	Stop() error
 	IsRunning() (bool, *time.Time)
 	AppendLog(string, string, string)

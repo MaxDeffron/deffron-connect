@@ -300,7 +300,7 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 		}
 		c.mu.Unlock()
 	} else {
-		pid, err = c.localRunner.StartValidated(cfgBytes)
+		pid, err = c.localRunner.StartValidated(cfgBytes, settings, nil)
 	}
 	if err != nil {
 		if wasSvc && useService && !errors.Is(err, service.ErrServiceStopped) {

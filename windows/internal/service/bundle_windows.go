@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc/mgr"
 
-	"myvpn/internal/dpi"
+	"myvpn/internal/integrity"
 )
 
 const serviceBinary = "myvpn-service.exe"
@@ -149,13 +148,42 @@ func (id installation) stage() (deployment, error) {
 			_ = os.RemoveAll(d.root)
 		}
 	}()
-	if err := stageFiles(filepath.Dir(id.source), filepath.Dir(d.exe())); err != nil {
+	source, dest := filepath.Dir(id.source), filepath.Dir(d.exe())
+	original, err := fileDigest(id.source)
+	if err != nil {
+		return deployment{}, err
+	}
+	// Staging precedes stopping the old service. A partially removed optional
+	// kit cannot supply code or prevent installing the independent core.
+	groups := []integrity.Group{integrity.Core}
+	release, err := integrity.Hold(source, integrity.Core)
+	if err != nil {
+		return deployment{}, err
+	}
+	defer release()
+	for _, g := range []integrity.Group{integrity.Tunnel, integrity.DPI} {
+		closeKit, err := integrity.Hold(source, g)
+		if err != nil {
+			continue
+		}
+		defer closeKit()
+		groups = append(groups, g)
+	}
+	if err := stageFiles(source, dest, groups...); err != nil {
 		return deployment{}, err
 	}
 	d.hash, err = fileDigest(d.exe())
 	if err != nil {
 		return deployment{}, err
 	}
+	if d.hash != original {
+		return deployment{}, errOtherInstall
+	}
+	staged, err := integrity.Hold(dest, groups...)
+	if err != nil {
+		return deployment{}, err
+	}
+	defer staged()
 	if err := os.WriteFile(filepath.Join(d.root, "installation.txt"), []byte(d.command()), 0600); err != nil {
 		return deployment{}, err
 	}
@@ -163,61 +191,30 @@ func (id installation) stage() (deployment, error) {
 	return d, nil
 }
 
-func approvedFile(rel string) bool {
-	if !filepath.IsLocal(rel) {
-		return false
-	}
-	dir, name := filepath.Dir(rel), filepath.Base(rel)
-	ext := strings.ToLower(filepath.Ext(name))
-	switch dir {
-	case ".":
-		return name == serviceBinary || name == "sing-box.exe" || name == "wintun.dll"
-	case `zapret\bin`:
-		switch strings.ToLower(name) {
-		case "winws.exe", "cygwin1.dll", "windivert.dll", "windivert64.sys":
-			return true
-		default:
-			return ext == ".bin"
-		}
-	case `zapret\lists`:
-		return name == "list-exclude.txt" || name == "ipset-exclude.txt" || name == "ipset-all.base.txt"
-	case `zapret\strategies`:
-		return ext == ".bat" && dpi.ValidPresetID(name[:len(name)-len(ext)])
-	}
-	return false
-}
-
-// Copy bytes only during the elevated install. Do not inherit source ACLs,
-// links, external kit maintenance scripts, arbitrary lists or user profiles.
-func stageFiles(source, dest string) error {
+// Enumerate the compiled catalog, never the contents of the portable
+// directory. Mutable lists are regenerated in the service runtime directory.
+func stageFiles(source, dest string, groups ...integrity.Group) error {
 	root, err := os.OpenRoot(source)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
-	for _, dir := range []string{".", `zapret\bin`, `zapret\lists`, `zapret\strategies`} {
-		files, err := fs.ReadDir(root.FS(), filepath.ToSlash(dir))
-		if dir != "." && errors.Is(err, os.ErrNotExist) {
-			continue
-		}
+	files := []string{serviceBinary}
+	for _, g := range groups {
+		files = append(files, integrity.Files(g)...)
+	}
+	for _, file := range files {
+		rel := filepath.FromSlash(file)
+		info, err := root.Lstat(rel)
 		if err != nil {
 			return err
 		}
-		for _, e := range files {
-			rel := filepath.Join(dir, e.Name())
-			if !approvedFile(rel) {
-				continue
-			}
-			if !e.Type().IsRegular() {
-				return errors.New("недопустимый файл службы")
-			}
-			if err := copyFile(root, rel, filepath.Join(dest, rel)); err != nil {
-				return err
-			}
+		if !info.Mode().IsRegular() {
+			return errors.New("недопустимый файл службы")
 		}
-	}
-	if _, err := os.Stat(filepath.Join(dest, "sing-box.exe")); err != nil {
-		return err
+		if err := copyFile(root, rel, filepath.Join(dest, rel)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -730,10 +730,22 @@ try {
   page.on('response', res => { if (res.status() >= 400) issues.push(res.url()); });
   const settings = structuredClone(fixtures.settings);
   const saves = [];
+  let fileChecks = 0;
+  let fileResults = [
+    { group: 'core', state: 'verified' },
+    { group: 'tun', state: 'verified' },
+    { group: 'service', state: 'verified' },
+    { group: 'dpi', state: 'optional' },
+  ];
   let checkResult = 'empty';
   let debugLanguage = 'en';
   await page.route('**/*', route => {
     const { origin, pathname } = new URL(route.request().url());
+    if (origin === 'http://ui.test' && pathname === '/api/components') {
+      assert.equal(route.request().method(), 'GET');
+      fileChecks++;
+      return route.fulfill({ json: fileResults });
+    }
     if (origin === 'http://ui.test' && pathname === '/api/debug-bundle' && route.request().method() === 'GET') {
       assert.equal(new URL(route.request().url()).searchParams.get('lang'), debugLanguage);
       return route.fulfill({ json: { bundle: '# Deffron Connect Safe Debug Bundle\n\n- State: disconnected\n- Service: idle\n- Recent errors: 0', copied: false } });
@@ -848,6 +860,9 @@ try {
   await page.getByRole('button', { name: 'Diagnostics', exact: true }).click();
   await dialog.waitFor();
   assert.equal(await page.evaluate(() => window.copied), undefined);
+  await dialog.getByText('Not installed', { exact: true }).waitFor();
+  assert.equal(await dialog.getByText('Verified', { exact: true }).count(), 3);
+  assert.equal(fileChecks, 1);
   const check = dialog.getByRole('button', { name: 'Check configuration' });
   await check.click();
   await dialog.getByText('Add a server in Subscriptions.').waitFor();
@@ -865,8 +880,27 @@ try {
   await dialog.getByText('Diagnostics copied to clipboard').waitFor();
   const copied = await page.evaluate(() => window.copied);
   assert.match(copied, /check=ok routes=11 dns=5/);
-  assert.ok(copied.startsWith(clientName + ' v1.3.0'));
+  assert.ok(copied.startsWith(clientName + ' v1.3.1'));
   assert.match(copied, /Deffron Connect Safe Debug Bundle/);
+  assert.match(copied, /core=verified\ntun=verified\nservice=verified\ndpi=optional/);
+  assert.equal(fileChecks, 1);
+  fileResults = [
+    { group: 'core', state: 'changed', file: 'sing-box.exe' },
+    { group: 'tun', state: 'locked', file: 'wintun.dll' },
+    { group: 'service', state: 'unverified', file: 'myvpn-service.exe' },
+    { group: 'dpi', state: 'missing', file: 'zapret/bin/WinDivert64.sys' },
+  ];
+  await dialog.getByRole('button', { name: 'Recheck files' }).click();
+  for (const label of ['Hash mismatch', 'Missing file', 'File in use', 'No reference hash']) {
+    await dialog.getByText(label, { exact: true }).waitFor();
+  }
+  assert.equal(fileChecks, 2);
+  assert.equal(await dialog.getByText('Configuration passed').count(), 0);
+  assert.equal(await dialog.evaluate(d => d.scrollWidth > d.clientWidth || d.scrollHeight > d.clientHeight), false);
+  checkResult = 'integrity';
+  await check.click();
+  await dialog.getByText('Check the VPN core files first.').waitFor();
+  if (shots) await page.screenshot({ animations: 'disabled', path: shots + '/components-en-900x600.png' });
   await page.keyboard.press('Escape');
   await dialog.waitFor({ state: 'detached' });
   await page.getByRole('button', { name: 'Emergency network reset' }).click();
@@ -875,6 +909,9 @@ try {
   await page.locator('.language-switch [lang=ru]').click();
   debugLanguage = 'ru';
   await page.getByRole('button', { name: 'Диагностика', exact: true }).click();
+  await dialog.getByText('Хеш не совпал', { exact: true }).waitFor();
+  await dialog.getByText('Файл занят', { exact: true }).waitFor();
+  assert.equal(await dialog.evaluate(d => d.scrollWidth > d.clientWidth || d.scrollHeight > d.clientHeight), false);
   checkResult = 'ports';
   await dialog.getByRole('button', { name: 'Проверить конфигурацию' }).click();
   await dialog.getByText('Порты локального прокси и API должны отличаться').waitFor();

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"myvpn/internal/integrity"
 	"myvpn/internal/model"
 )
 
@@ -58,5 +59,19 @@ func TestDPIAndRulesRestartCoreOnceAndReportFailure(t *testing.T) {
 		if rec.Code != 400 || !strings.Contains(rec.Body.String(), core.startErr.Error()) || core.starts != 1 || reloads != 1 {
 			t.Fatalf("%s: HTTP %d, %d core starts, %d DPI launches", path, rec.Code, core.starts, reloads)
 		}
+	}
+}
+
+func TestMissingDPIDoesNotDisturbConnectedVPN(t *testing.T) {
+	c := newTestController(t, t.TempDir())
+	core := useSyntheticCore(c)
+	c.state = model.StateConnected
+	c.serviceGuard = true
+	var f *integrity.Failure
+	if err := c.StartDPI(t.Context()); !errors.As(err, &f) || f.Group != integrity.DPI || f.State != "missing" {
+		t.Fatalf("wrong DPI failure: %v", err)
+	}
+	if core.starts != 0 || core.stops != 0 || !c.isConnected() || !c.serviceGuard || c.store.GetSettings().DPI.Enabled {
+		t.Fatal("DPI failure changed the active session")
 	}
 }

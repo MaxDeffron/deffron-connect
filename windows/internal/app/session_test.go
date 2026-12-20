@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"myvpn/internal/engine"
 	"myvpn/internal/model"
 	"myvpn/internal/netguard"
 	"myvpn/internal/service"
@@ -26,7 +27,7 @@ type syntheticCore struct {
 
 func (r *syntheticCore) ValidateConfig([]byte) error { return nil }
 
-func (r *syntheticCore) StartValidated([]byte) (int, error) {
+func (r *syntheticCore) StartValidated([]byte, model.AppSettings, engine.SessionGuard) (int, error) {
 	r.starts++
 	return 123, r.startErr
 }
