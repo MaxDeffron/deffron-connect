@@ -86,25 +86,25 @@ func applyLayer1OpenVPN(ctx *BuildContext, settings model.AppSettings, ovpn *Ope
 	corpSuffixes := corporateDNS(ctx, settings, ovpn)
 
 	if len(corpSuffixes) > 0 {
-		ctx.RouteRules = append(ctx.RouteRules, RouteRule{
-			DomainSuffix: corpSuffixes,
-			Action:       "route",
-			Outbound:     TagDirectOVPN,
-		})
+		appendWorkDomainRoute(ctx, RouteRule{DomainSuffix: corpSuffixes})
 	}
-	ctx.RouteRules = append(ctx.RouteRules,
-		RouteRule{
-			Domain:       []string{"localhost"},
-			DomainSuffix: []string{".localhost"},
-			Action:       "route",
-			Outbound:     TagDirect,
-		},
-		RouteRule{
-			DomainRegex: []string{`^[^.]+$`},
-			Action:      "route",
-			Outbound:    TagDirectOVPN,
-		},
-	)
+	ctx.RouteRules = append(ctx.RouteRules, RouteRule{
+		Domain:       []string{"localhost"},
+		DomainSuffix: []string{".localhost"},
+		Action:       "route",
+		Outbound:     TagDirect,
+	})
+	appendWorkDomainRoute(ctx, RouteRule{DomainRegex: []string{`^[^.]+$`}})
+}
+
+// CONNECT and SOCKS can supply a hostname without an IP. Resolve it through
+// the ordered DNS rules before the direct outbound uses default_domain_resolver.
+// TUN already has the destination IP and must not trigger another lookup.
+func appendWorkDomainRoute(ctx *BuildContext, match RouteRule) {
+	resolve := match
+	resolve.Inbound, resolve.Action = []string{"mixed-in"}, "resolve"
+	match.Action, match.Outbound = "route", TagDirectOVPN
+	ctx.RouteRules = append(ctx.RouteRules, resolve, match)
 }
 
 func rejectWorkDomains(ctx *BuildContext, domains []string) {
@@ -191,7 +191,7 @@ func corporateDNS(ctx *BuildContext, settings model.AppSettings, ovpn *OpenVPNRu
 		}
 		// A valid child of a reserved parent must still be reachable.
 		if rejecting {
-			ctx.RouteRules = append(ctx.RouteRules, RouteRule{Action: "route", DomainSuffix: []string{suffix}, Outbound: TagDirectOVPN})
+			appendWorkDomainRoute(ctx, RouteRule{DomainSuffix: []string{suffix}})
 		}
 		suffixes = append(suffixes, suffix)
 		appendCorporateRules(ctx, DNSRule{DomainSuffix: []string{suffix}}, register(namespaces[suffix]))

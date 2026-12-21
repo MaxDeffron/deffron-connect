@@ -98,7 +98,7 @@ type RouteRule struct {
 	ProcessPath      []string `json:"process_path,omitempty"`
 	ProcessPathRegex []string `json:"process_path_regex,omitempty"`
 	Port             []uint16 `json:"port,omitempty"`
-	Action           string   `json:"action"` // "sniff" | "hijack-dns" | "route" | "reject"
+	Action           string   `json:"action"` // "sniff" | "hijack-dns" | "resolve" | "route" | "reject"
 	Outbound         string   `json:"outbound,omitempty"`
 }
 

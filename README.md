@@ -50,7 +50,9 @@ With Kill Switch active, the Windows service checks for one OpenVPN Connect TAP 
 
 The OpenVPN panel shows discovered networks and DNS servers separately from the rules installed by the service. The counters describe local configuration. They cannot confirm access to an internal site. No site probes are sent. The diagnostics report includes counts and status codes without work names or addresses.
 
-If your VPN supplies no work domains, enter a hostname such as `portal.corp.example` without a URL scheme or path. Dedicated Windows DNS policies take priority over regional rules. While compatibility is enabled, Deffron rejects queries it handles for configured work domains when the work adapter is absent. It also remembers discovered work zones in memory during temporary disconnects. Apps using independent DNS can behave differently.
+If your VPN supplies no work domains, enter a hostname such as `portal.corp.example` without a URL scheme or path. Dedicated Windows DNS policies take priority over regional rules. When an app sends a work hostname to the local proxy, Deffron resolves it using the work DNS rules before opening the connection.
+
+While compatibility is enabled, Deffron rejects queries it handles for configured work domains when the work adapter is absent. It also remembers discovered work zones in memory during temporary disconnects. Apps using independent DNS can behave differently.
 
 ### Window and system tray
 
@@ -157,7 +159,7 @@ cd ..\emulator
 go run . --myvpn ..\windows --matrix ..\windows\dist\matrix --strict --json
 ```
 
-The exporter generates seven synthetic configurations. The emulator validates them with the local core and checks 129 routing expectations without opening a tunnel. The matrix includes app inclusion and exclusion, conflicting destination rules, OpenVPN split DNS and the difference between a dashboard probe and a browser request. For the work profile it checks Windows routes independently from TUN exclusions, including cached addresses. The Windows Go suite also exercises the real core with loopback-only proxy and DNS servers when the executable is available. Live connectivity, DNS behavior and egress IP still depend on the host network and the selected server.
+The exporter generates seven synthetic configurations. The emulator validates them with the local core and checks 133 routing expectations without opening a tunnel. The matrix covers app inclusion and exclusion, conflicting destination rules, OpenVPN split DNS and the difference between a dashboard probe and a browser request. For the work profile it checks Windows routes independently from TUN exclusions, cached addresses and DNS selection for HTTP CONNECT. The Windows Go suite also exercises the real core with loopback-only proxy and DNS servers when the executable is available. Live connectivity, DNS behavior and egress IP still depend on the host network and the selected server.
 
 ## Keep profiles private
 

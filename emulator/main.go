@@ -145,7 +145,8 @@ func run(args []string, out, stderr io.Writer) int {
 					source := fmt.Sprintf("IPv%d", row.IP)
 					if row.IP == 0 {
 						source = "CONNECT по имени"
-					} else if row.DNS != "" {
+					}
+					if row.DNS != "" {
 						source = "DNS=" + row.DNS + " " + source
 					}
 					fmt.Fprintf(out, "  [%s] %s\n         %s %s -> %s · %s\n", label, row.Name, source, row.Rule, row.Outbound, details)

@@ -113,7 +113,7 @@ func TestWorkReservationsPrecedeRegionalAndParentRules(t *testing.T) {
 				}
 			}
 			for _, r := range cfg.Route.Rules {
-				if match(r.DomainSuffix) {
+				if r.Action != "resolve" && match(r.DomainSuffix) {
 					path = r.Outbound
 					if r.Action == "reject" {
 						path = "reject"
@@ -125,5 +125,44 @@ func TestWorkReservationsPrecedeRegionalAndParentRules(t *testing.T) {
 				t.Fatalf("got DNS %q and route %q", dns, path)
 			}
 		})
+	}
+}
+
+func TestWorkDomainResolutionOnlyForMixedInbound(t *testing.T) {
+	s := model.DefaultSettings()
+	s.OpenVPN.Enabled = true
+	state := &OpenVPNRuntimeState{
+		AdapterUp: true, InterfaceName: "Work", DNSServers: []string{"192.0.2.1"},
+		DNSSuffixes: []string{".corp.test"}, RoutesCIDR: []string{"10.42.0.0/16"},
+		DomainResolvers: map[string][]string{".branch.example.ru": {"192.0.2.2"}},
+		ReservedDomains: []string{".example.ru"},
+	}
+	for _, mode := range []model.TunnelMode{model.ModeTUN, model.ModeTUNAndProxy, model.ModeSystemProxy} {
+		s.Mode = mode
+		cfg, err := BuildStruct(BuildInput{Settings: s, Nodes: sampleNodes(), OpenVPNState: state})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names int
+		for i, rule := range cfg.Route.Rules {
+			if rule.Action == "resolve" {
+				if !slices.Equal(rule.Inbound, []string{"mixed-in"}) || rule.Outbound != "" ||
+					i+1 == len(cfg.Route.Rules) || cfg.Route.Rules[i+1].Outbound != TagDirectOVPN {
+					t.Fatalf("%s: unsafe resolve rule %+v", mode, rule)
+				}
+			}
+			if rule.Outbound != TagDirectOVPN || len(rule.DomainSuffix)+len(rule.DomainRegex) == 0 {
+				continue
+			}
+			names++
+			if i == 0 || cfg.Route.Rules[i-1].Action != "resolve" ||
+				!slices.Equal(rule.DomainSuffix, cfg.Route.Rules[i-1].DomainSuffix) ||
+				!slices.Equal(rule.DomainRegex, cfg.Route.Rules[i-1].DomainRegex) {
+				t.Fatalf("%s: work route lacks matching resolve rule %+v", mode, rule)
+			}
+		}
+		if names < 2 {
+			t.Fatalf("%s: missing work routes", mode)
+		}
 	}
 }

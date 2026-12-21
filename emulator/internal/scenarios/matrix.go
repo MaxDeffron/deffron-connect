@@ -82,6 +82,10 @@ func CorporateFlows() []sim.FlowRequest {
 		{Name: "Work route with cached IP", DestIPv4: "10.42.1.70", PreResolved: true, Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectPath: "os-openvpn", ExpectZeroDPI: true},
 		{Name: "Unavailable work namespace", Domain: "portal.offline.example.ru", DestIPv4: "192.0.2.82", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "reject", ExpectPath: "reject", ExpectZeroDPI: true},
 		{Name: "Other regional .ru", Domain: "public.example.ru", DestIPv4: "192.0.2.83", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "dns-ru", ExpectPath: "direct", ExpectZeroDPI: true},
+		{Name: "CONNECT work suffix", MixedInbound: "mixed-in", Domain: "portal.corp.test", DestIPv4: "192.0.2.70", Network: "tcp", DestPort: 443, ExpectDNS: "dns-ovpn", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
+		{Name: "CONNECT short name", MixedInbound: "mixed-in", Domain: "intranet", DestIPv4: "192.0.2.71", Network: "tcp", DestPort: 443, ExpectDNS: "dns-ovpn", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
+		{Name: "CONNECT work policy before regional .ru", MixedInbound: "mixed-in", Domain: "portal.int.example.ru", DestIPv4: "10.42.1.70", Network: "tcp", DestPort: 443, ExpectDNS: "dns-ovpn-3", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
+		{Name: "CONNECT unavailable work namespace", MixedInbound: "mixed-in", Domain: "portal.offline.example.ru", Network: "tcp", DestPort: 443, ExpectPath: "reject", ExpectZeroDPI: true},
 	}
 }
 
