@@ -123,6 +123,49 @@ func TestMixedCONNECTRoutesByNameBeforeSniff(t *testing.T) {
 	}
 }
 
+func TestProxyWorkDNSRequiresAnExplicitResolve(t *testing.T) {
+	const resolve = `{"inbound":"mixed-in","domain_suffix":"work.test","action":"resolve"},`
+	const work = `{"domain_suffix":"work.test","outbound":"direct-ovpn"}`
+	for _, tc := range []struct {
+		name, rules, domain, wantDNS, wantOut string
+	}{
+		{"normal", resolve + work, "portal.work.test", "dns-ovpn", "direct-ovpn"},
+		{"missing resolve", work, "portal.work.test", "", "direct-ovpn"},
+		{"blocked", resolve + work, "gone.work.test", "reject", "reject"},
+		{"unrelated", resolve + work, "other.test", "", "proxy-select"},
+		{"earlier route wins", `{"domain":"portal.work.test","outbound":"direct"},` + resolve + work, "portal.work.test", "", "direct"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := `{
+				"inbounds":[{"type":"mixed","tag":"mixed-in"}],
+				"dns":{"final":"dns-direct","rules":[
+					{"domain":"gone.work.test","action":"reject"},
+					{"process_name":"svchost.exe","server":"system"},
+					{"domain_suffix":"work.test","server":"dns-ovpn"}
+				]},
+				"route":{"rules":[` + tc.rules + `],"final":"proxy-select"}
+			}`
+			m, err := sim.LoadSingBoxFromJSON([]byte(cfg), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			e := sim.Engine{Host: sim.DefaultUserPCTopology(), SingBox: m}
+			req := sim.FlowRequest{Domain: tc.domain, DestIPv4: "192.0.2.9", DestPort: 443, Network: "tcp", ProcessName: "browser.exe", MixedInbound: "mixed-in"}
+			trace := e.TraceFlow(req)
+			if trace.DNSServerUsed != tc.wantDNS || trace.SingBoxOutbound != tc.wantOut ||
+				trace.DeliveredOK != (tc.wantOut != "reject") || len(trace.Issues) != 0 {
+				t.Fatal(trace)
+			}
+			if tc.wantOut == "direct-ovpn" {
+				req.ExpectDNS = "dns-ovpn"
+				if got := e.TraceFlow(req); (len(got.Issues) != 0) != (tc.wantDNS == "") {
+					t.Fatalf("missing work DNS must fail the audit: %+v", got)
+				}
+			}
+		})
+	}
+}
+
 func TestIPv6FallbackOnlyBeforeSniff(t *testing.T) {
 	f := sim.FlowRequest{Network: "tcp", Domain: "example.org", DestIPv4: "198.51.100.3", DestIPv6: "2001:db8::3", DestPort: 443, L7Proto: "tls"}
 	host := sim.DefaultUserPCTopology()
@@ -147,6 +190,9 @@ func TestInvalidOrUnsupportedSingBoxRulesFailClosed(t *testing.T) {
 	for _, rule := range []string{
 		`{"action":"route"}`,
 		`{"action":"resolve"}`,
+		`{"inbound":"mixed-in","action":"resolve"}`,
+		`{"inbound":"tun-in","domain_suffix":"work.test","action":"resolve"}`,
+		`{"inbound":"mixed-in","domain_suffix":"work.test","action":"resolve","outbound":"direct"}`,
 		`{"outbound":"direct","rule_set":"unknown"}`,
 		`{"outbound":"direct","process_path_regex":"["}`,
 	} {

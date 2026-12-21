@@ -1,29 +1,34 @@
 package killswitch
 
 import (
-	"net"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows"
 
 	"myvpn/internal/model"
+	"myvpn/internal/openvpn"
 )
 
 // Only the local service derives these values. Failed lookups result in
 // fewer exceptions, never in a broader permit.
 type hostInfo struct {
 	resolve      appIDFunc
-	dhcpHost     string
+	serviceHost  string
 	openVPNPaths []string
-	openVPNLUID  uint64
+	work         workAccess
+	dnsClient    *windows.SECURITY_DESCRIPTOR
 }
+
+// The service SID for NT SERVICE\Dnscache (sc.exe showsid Dnscache).
+// Only grant FWP_ACTRL_MATCH_FILTER (0x1) to tokens carrying this SID.
+// A fixed SID avoids account/domain lookups when the machine is offline.
+const dnsClientSDDL = "D:(A;;CC;;;S-1-5-80-859482183-879914841-863379149-1145462774-2388618682)"
 
 func inspectHost(s model.AppSettings) hostInfo {
 	h := hostInfo{resolve: localAppID}
-	if dir, err := windows.GetSystemDirectory(); err == nil {
-		h.dhcpHost = filepath.Join(dir, "svchost.exe")
+	if dir, err := windows.GetSystemDirectory(); err == nil && strings.EqualFold(filepath.Base(dir), "System32") {
+		h.serviceHost = filepath.Join(dir, "svchost.exe")
 	}
 	if !s.OpenVPN.Enabled {
 		return h
@@ -37,21 +42,15 @@ func inspectHost(s model.AppSettings) hostInfo {
 		h.openVPNPaths = append(h.openVPNPaths, openVPNPaths(root)...)
 	}
 
-	interfaces, _ := net.Interfaces()
-	for _, iface := range interfaces {
-		if iface.Flags&net.FlagUp == 0 {
-			continue
-		}
-		row := windows.MibIfRow2{InterfaceIndex: uint32(iface.Index)}
-		if windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, &row) != nil ||
-			!isOpenVPN(&row, s.OpenVPN.AdapterName) {
-			continue
-		}
-		if h.openVPNLUID != 0 {
-			h.openVPNLUID = 0 // Multiple candidates. Do not guess which one is corporate.
-			break
-		}
-		h.openVPNLUID = row.InterfaceLuid
+	adapters, policies := openvpn.LocalSnapshot()
+	h.work = inspectWork(s, adapters, policies, func(row *windows.MibIfRow2) error {
+		return windows.GetIfEntry2Ex(windows.MibIfEntryNormalWithoutStatistics, row)
+	})
+	if adapters != nil {
+		h.work.info.SnapshotID = openvpn.SnapshotID(openvpn.AnalyzeSnapshot(adapters, policies, s))
+	}
+	if len(h.work.dns) != 0 {
+		h.dnsClient, _ = windows.SecurityDescriptorFromString(dnsClientSDDL)
 	}
 	return h
 }
@@ -76,13 +75,6 @@ func isOpenVPN(row *windows.MibIfRow2, adapterName string) bool {
 	if alias := strings.TrimSpace(adapterName); alias != "" && !strings.EqualFold(alias, windows.UTF16ToString(row.Alias[:])) {
 		return false
 	}
-	desc, suffix, numbered := strings.Cut(windows.UTF16ToString(row.Description[:]), " #")
-	if desc != "OpenVPN Data Channel Offload" {
-		return false
-	}
-	if !numbered {
-		return true
-	}
-	n, err := strconv.ParseUint(suffix, 10, 32)
-	return err == nil && n > 0
+	kind := openvpn.DriverKind(windows.UTF16ToString(row.Description[:]))
+	return kind == "dco" || kind == "tap"
 }

@@ -51,7 +51,8 @@ func TestBundleOmitsPrivateSettingsRoutesAndLogText(t *testing.T) {
 			State: model.StateError, Mode: model.ModeTUN, SingBoxVersion: "sing-box version 1.14.4",
 			LastError:         "lookup private-gateway.example on [2001:db8::7]:53: no such host",
 			SelfHealTriggered: "private-path", SelectedNodeTag: "private-tag",
-			OpenVPN: model.OpenVPNLiveInfo{AdapterUp: true, RoutesCount: 7, InterfaceName: "private-interface"},
+			OpenVPN: model.OpenVPNLiveInfo{AdapterUp: true, RoutesCount: 7, InterfaceName: "private-interface",
+				Driver: "tap", DNSCount: 2, DomainsCount: 4, GuardState: "ready", GuardRoutes: 5, GuardDNS: 2},
 		},
 		Settings: s, ConfigJSON: cfg,
 		Adapters: []netguard.AdapterSummary{{Name: "private-adapter", MTU: 1432, Up: true, Addresses: []string{"192.168.31.2/24", "fe80::f0/64"}}},
@@ -71,7 +72,7 @@ func TestBundleOmitsPrivateSettingsRoutesAndLogText(t *testing.T) {
 			t.Errorf("sensitive value in bundle: %q", leak)
 		}
 	}
-	for _, useful := range []string{"sing-box version 1.14.4", "whitelist", "armed=true | **Failover** waiting\n", "routes=7", "1432", "vless", "8443", "dns-ovpn", "ws", "no such host", "[01:02:03] [core/error]", "timeout"} {
+	for _, useful := range []string{"sing-box version 1.14.4", "whitelist", "armed=true | **Failover** waiting\n", "driver=tap, routes=7, dns_servers=2, zones=4", "state=ready, allowed_routes=5, allowed_dns=2", "1432", "vless", "8443", "dns-ovpn", "ws", "no such host", "[01:02:03] [core/error]", "timeout"} {
 		if !strings.Contains(bundle, useful) {
 			t.Errorf("missing diagnostic clue: %q", useful)
 		}

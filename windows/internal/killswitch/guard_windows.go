@@ -23,6 +23,7 @@ type Guard struct {
 	session session
 	layer   wf.SublayerID
 	rules   []wf.RuleID
+	work    model.OpenVPNGuardInfo
 }
 
 // Active reports whether the guard owns a committed policy.
@@ -30,6 +31,14 @@ func (g *Guard) Active() bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.session != nil
+}
+
+// OpenVPNStatus describes only filters in the last committed policy.
+// It contains no adapter names, addresses or DNS namespaces.
+func (g *Guard) OpenVPNStatus() model.OpenVPNGuardInfo {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.work
 }
 
 // Arm installs or atomically replaces the policy. The caller supplies the
@@ -43,7 +52,7 @@ func (g *Guard) arm(settings model.AppSettings, corePath string, host hostInfo, 
 	defer g.mu.Unlock()
 
 	// Resolve paths before taking WFP's global transaction lock.
-	rules, err := policy(settings, corePath, host)
+	rules, work, err := policy(settings, corePath, host)
 	if err != nil {
 		return err
 	}
@@ -73,7 +82,7 @@ func (g *Guard) arm(settings model.AppSettings, corePath string, host hostInfo, 
 		}
 		return fmt.Errorf("install WFP policy: %w", err)
 	}
-	g.session, g.layer = s, layer
+	g.session, g.layer, g.work = s, layer, work
 	g.rules = g.rules[:0]
 	for _, r := range rules {
 		g.rules = append(g.rules, r.ID)
@@ -92,6 +101,7 @@ func (g *Guard) Release() error {
 	}
 	err := g.session.Close()
 	g.session, g.layer, g.rules = nil, wf.SublayerID{}, nil
+	g.work = model.OpenVPNGuardInfo{}
 	if err != nil {
 		return fmt.Errorf("close WFP session: %w", err)
 	}

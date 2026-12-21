@@ -43,15 +43,16 @@ The [Windows workflow](../../.github/workflows/windows-provenance.yml) tests and
 Verify the downloaded ZIP with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify) from its download directory. Choose the expected release tag independently of the file.
 
 ```powershell
+$version = '1.3.3'
+$tag = "v$version"
 $repo = 'MaxDeffron/deffron-connect'
-gh attestation verify .\DeffronConnect-1.3.2-Windows-x64.zip --repo $repo --source-ref refs/tags/v1.3.2 --signer-workflow "$repo/.github/workflows/windows-provenance.yml" --deny-self-hosted-runners
+gh attestation verify ".\DeffronConnect-$version-Windows-x64.zip" --repo $repo --source-ref "refs/tags/$tag" --signer-workflow "$repo/.github/workflows/windows-provenance.yml" --deny-self-hosted-runners
+if ($LASTEXITCODE) { throw 'Archive verification failed' }
 ```
 
-After the ZIP passes verification, extract it. To verify individual files again from the extracted directory, run
+After the ZIP passes verification, extract it. In the same PowerShell session, change to the extracted directory and verify the four files against the same tag.
 
 ```powershell
-$tag = 'v1.3.2'
-$repo = 'MaxDeffron/deffron-connect'
 foreach ($file in 'DeffronConnect.exe', 'bin/myvpn-service.exe', 'runtime.sha256', 'SHA256SUMS.txt') {
     gh attestation verify $file --repo $repo --source-ref "refs/tags/$tag" --signer-workflow "$repo/.github/workflows/windows-provenance.yml" --deny-self-hosted-runners
     if ($LASTEXITCODE) { throw "Verification failed for $file" }

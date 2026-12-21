@@ -30,17 +30,18 @@ type auditCase struct {
 	Flows         []flowResult `json:"flows"`
 }
 type flowResult struct {
-	Name        string   `json:"scenario"`
-	Passed      bool     `json:"passed"`
-	Expected    string   `json:"expected"`
-	ExpectedDNS string   `json:"expected_dns,omitempty"`
-	DNS         string   `json:"dns"`
-	IP          int      `json:"ip_version"`
-	Rule        string   `json:"rule"`
-	Outbound    string   `json:"outbound"`
-	DPI         bool     `json:"dpi_match"`
-	Issues      []string `json:"issues"`
-	Warnings    []string `json:"warnings,omitempty"`
+	Name         string   `json:"scenario"`
+	Passed       bool     `json:"passed"`
+	Expected     string   `json:"expected"`
+	ExpectedDNS  string   `json:"expected_dns,omitempty"`
+	DNS          string   `json:"dns"`
+	IP           int      `json:"ip_version"`
+	Rule         string   `json:"rule"`
+	Outbound     string   `json:"outbound"`
+	ViaWorkRoute bool     `json:"via_work_route,omitempty"`
+	DPI          bool     `json:"dpi_match"`
+	Issues       []string `json:"issues"`
+	Warnings     []string `json:"warnings,omitempty"`
 }
 
 func (r *report) add(item auditCase) {
@@ -84,13 +85,13 @@ func issueCode(s string) string {
 }
 func safeTag(tag string) string {
 	switch tag {
-	case "", "direct", "reject", "proxy-select", "dns-direct", "dns-ru", "dns-remote", "dns-fake", "isp-dns", "auto", "dns-local", "direct-ovpn", "dns-ovpn":
+	case "", "direct", "reject", "proxy-select", "dns-direct", "dns-ru", "dns-remote", "dns-fake", "isp-dns", "auto", "dns-local", "direct-ovpn", "dns-ovpn", "dns-ovpn-2", "dns-ovpn-3", "dns-ovpn-4":
 		return tag
 	}
 	return "other"
 }
 
-var rulePattern = regexp.MustCompile(`^(rule#[0-9]+|dns-reject|final)`)
+var rulePattern = regexp.MustCompile(`^(rule#[0-9]+|dns-reject|route-exclude-address|final)`)
 
 func summarize(tr sim.FlowTrace, ok bool) flowResult {
 	row := flowResult{
@@ -98,7 +99,8 @@ func summarize(tr sim.FlowTrace, ok bool) flowResult {
 		ExpectedDNS: safeTag(tr.Flow.ExpectDNS), DNS: safeTag(tr.DNSServerUsed),
 		IP: tr.SelectedIPFamily, Rule: rulePattern.FindString(tr.SingBoxRuleMatch),
 		Outbound: safeTag(tr.SingBoxOutbound), DPI: tr.PhysicalMatchedDPI || tr.TunCapturedByDPI,
-		Issues: []string{},
+		ViaWorkRoute: tr.ViaWorkRoute,
+		Issues:       []string{},
 	}
 	for _, s := range tr.Warnings {
 		row.Warnings = append(row.Warnings, issueCode(s))

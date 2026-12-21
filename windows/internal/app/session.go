@@ -57,6 +57,7 @@ func (c *Controller) resumeService(settings model.AppSettings) bool {
 		return true
 	}
 	c.usingServiceDPI = ds.DPI.Running
+	c.openVPNGuard = ds.OpenVPNGuard
 	c.usedService = ds.DPI.Running || ds.KillSwitchActive
 	c.serviceGuard = ds.KillSwitchActive
 	if !ds.Running {
@@ -127,6 +128,7 @@ func (c *Controller) pollService(ctx context.Context, svcRunning bool, read func
 				return nil
 			}
 			c.serviceGuard = ds.KillSwitchActive
+			c.openVPNGuard = ds.OpenVPNGuard
 			c.servicePending = ds.Running
 			if (ds.KillSwitchActive || ds.Running) && c.state == model.StateDisconnected {
 				c.state = model.StateError
@@ -162,7 +164,11 @@ func (c *Controller) observeService(ctx context.Context, session uint64, start t
 		return
 	}
 	recovering := c.coreWarning != ""
+	c.openVPNGuard = ds.OpenVPNGuard
 	c.serviceGuard = ds.KillSwitchActive
+	if ds.Running && ds.KillSwitchActive {
+		c.ovpnWatcher.CheckGuard(ds.OpenVPNGuard.SnapshotID)
+	}
 	c.servicePending = false
 	c.coreWarning = ""
 	if ds.Running && c.protectionExpected && !ds.KillSwitchActive {
@@ -260,7 +266,7 @@ func (c *Controller) configureProxyLocked(ctx context.Context, settings model.Ap
 	}
 	if err == nil && settings.Mode != model.ModeTUN {
 		var bypass []string
-		if settings.OpenVPN.Enabled && ovpn != nil {
+		if settings.OpenVPN.Enabled && ovpn != nil && ovpn.AdapterUp && ovpn.InterfaceName != "" {
 			for _, domains := range [][]string{ovpn.DNSSuffixes, settings.OpenVPN.CustomDomains} {
 				for _, domain := range domains {
 					if s := strings.TrimPrefix(strings.TrimSpace(domain), "."); s != "" {

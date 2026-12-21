@@ -3,6 +3,7 @@ package configgen
 import (
 	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 
 	"myvpn/internal/model"
@@ -66,5 +67,102 @@ func TestNRPTWithoutAdapterResolversRejectsOtherCorporateNames(t *testing.T) {
 	if len(r) != 3 || r[1].Server != TagDNSOVPN || !slices.Equal(r[1].DomainSuffix, []string{"partner.test"}) ||
 		r[2].Action != "reject" || len(r[2].DomainRegex) == 0 || !slices.Contains(r[2].DomainSuffix, "corp.test") {
 		t.Fatal(r)
+	}
+}
+
+func TestWorkReservationsPrecedeRegionalAndParentRules(t *testing.T) {
+	s := model.DefaultSettings()
+	s.OpenVPN.Enabled = true
+	s.DirectRu = true
+	s.BlockForeignRuMirrors = true
+	s.OpenVPN.CustomDomains = []string{"private.example.ru"}
+	for _, tc := range []struct {
+		name                string
+		state               *OpenVPNRuntimeState
+		hostname, dns, path string
+	}{
+		{"no_adapter", nil, "portal.private.example.ru", "reject", "reject"},
+		{"disconnected", &OpenVPNRuntimeState{ReservedDomains: []string{".office.example.ru"}}, "office.example.ru", "reject", "reject"},
+		{"lost_child", &OpenVPNRuntimeState{AdapterUp: true, InterfaceName: "Work", ReservedDomains: []string{".branch.example.ru"}, DNSSuffixes: []string{".example.ru"}, DNSServers: []string{"10.42.1.53"}}, "portal.branch.example.ru", "reject", "reject"},
+		{"empty_policy", &OpenVPNRuntimeState{AdapterUp: true, InterfaceName: "Work", DNSServers: []string{"10.42.1.53"}, DomainResolvers: map[string][]string{".branch.example.ru": nil}}, "portal.branch.example.ru", "reject", "reject"},
+		{"more_specific", &OpenVPNRuntimeState{AdapterUp: true, InterfaceName: "Work", ReservedDomains: []string{".example.ru"}, DomainResolvers: map[string][]string{".branch.example.ru": {"10.42.1.53"}}}, "portal.branch.example.ru", TagDNSOVPN, TagDirectOVPN},
+		{"other_ru", nil, "unrelated.example.ru", TagDNSRu, TagDirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := BuildStruct(BuildInput{Settings: s, Nodes: sampleNodes(), OpenVPNState: tc.state})
+			if err != nil {
+				t.Fatal(err)
+			}
+			match := func(names []string) bool {
+				for _, prefix := range names {
+					zone := corporateSuffix(prefix)
+					if tc.hostname == zone || strings.HasSuffix(tc.hostname, "."+zone) {
+						return true
+					}
+				}
+				return false
+			}
+			var dns, path string
+			for _, r := range cfg.DNS.Rules {
+				if match(r.DomainSuffix) {
+					dns = r.Server
+					if r.Action == "reject" {
+						dns = "reject"
+					}
+					break
+				}
+			}
+			for _, r := range cfg.Route.Rules {
+				if r.Action != "resolve" && match(r.DomainSuffix) {
+					path = r.Outbound
+					if r.Action == "reject" {
+						path = "reject"
+					}
+					break
+				}
+			}
+			if dns != tc.dns || path != tc.path {
+				t.Fatalf("got DNS %q and route %q", dns, path)
+			}
+		})
+	}
+}
+
+func TestWorkDomainResolutionOnlyForMixedInbound(t *testing.T) {
+	s := model.DefaultSettings()
+	s.OpenVPN.Enabled = true
+	state := &OpenVPNRuntimeState{
+		AdapterUp: true, InterfaceName: "Work", DNSServers: []string{"192.0.2.1"},
+		DNSSuffixes: []string{".corp.test"}, RoutesCIDR: []string{"10.42.0.0/16"},
+		DomainResolvers: map[string][]string{".branch.example.ru": {"192.0.2.2"}},
+		ReservedDomains: []string{".example.ru"},
+	}
+	for _, mode := range []model.TunnelMode{model.ModeTUN, model.ModeTUNAndProxy, model.ModeSystemProxy} {
+		s.Mode = mode
+		cfg, err := BuildStruct(BuildInput{Settings: s, Nodes: sampleNodes(), OpenVPNState: state})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names int
+		for i, rule := range cfg.Route.Rules {
+			if rule.Action == "resolve" {
+				if !slices.Equal(rule.Inbound, []string{"mixed-in"}) || rule.Outbound != "" ||
+					i+1 == len(cfg.Route.Rules) || cfg.Route.Rules[i+1].Outbound != TagDirectOVPN {
+					t.Fatalf("%s: unsafe resolve rule %+v", mode, rule)
+				}
+			}
+			if rule.Outbound != TagDirectOVPN || len(rule.DomainSuffix)+len(rule.DomainRegex) == 0 {
+				continue
+			}
+			names++
+			if i == 0 || cfg.Route.Rules[i-1].Action != "resolve" ||
+				!slices.Equal(rule.DomainSuffix, cfg.Route.Rules[i-1].DomainSuffix) ||
+				!slices.Equal(rule.DomainRegex, cfg.Route.Rules[i-1].DomainRegex) {
+				t.Fatalf("%s: work route lacks matching resolve rule %+v", mode, rule)
+			}
+		}
+		if names < 2 {
+			t.Fatalf("%s: missing work routes", mode)
+		}
 	}
 }

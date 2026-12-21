@@ -42,6 +42,13 @@ func applyLayer1OpenVPN(ctx *BuildContext, settings model.AppSettings, ovpn *Ope
 	}
 
 	if ovpn == nil || !ovpn.AdapterUp || ovpn.InterfaceName == "" {
+		// Explicit work suffixes and the last connected profile's known
+		// namespaces must not fall through to a public regional resolver.
+		protected := slices.Clone(settings.OpenVPN.CustomDomains)
+		if ovpn != nil {
+			protected = append(protected, ovpn.ReservedDomains...)
+		}
+		rejectWorkDomains(ctx, protected)
 		return
 	}
 
@@ -79,25 +86,40 @@ func applyLayer1OpenVPN(ctx *BuildContext, settings model.AppSettings, ovpn *Ope
 	corpSuffixes := corporateDNS(ctx, settings, ovpn)
 
 	if len(corpSuffixes) > 0 {
-		ctx.RouteRules = append(ctx.RouteRules, RouteRule{
-			DomainSuffix: corpSuffixes,
-			Action:       "route",
-			Outbound:     TagDirectOVPN,
-		})
+		appendWorkDomainRoute(ctx, RouteRule{DomainSuffix: corpSuffixes})
 	}
-	ctx.RouteRules = append(ctx.RouteRules,
-		RouteRule{
-			Domain:       []string{"localhost"},
-			DomainSuffix: []string{".localhost"},
-			Action:       "route",
-			Outbound:     TagDirect,
-		},
-		RouteRule{
-			DomainRegex: []string{`^[^.]+$`},
-			Action:      "route",
-			Outbound:    TagDirectOVPN,
-		},
-	)
+	ctx.RouteRules = append(ctx.RouteRules, RouteRule{
+		Domain:       []string{"localhost"},
+		DomainSuffix: []string{".localhost"},
+		Action:       "route",
+		Outbound:     TagDirect,
+	})
+	appendWorkDomainRoute(ctx, RouteRule{DomainRegex: []string{`^[^.]+$`}})
+}
+
+// CONNECT and SOCKS can supply a hostname without an IP. Resolve it through
+// the ordered DNS rules before the direct outbound uses default_domain_resolver.
+// TUN already has the destination IP and must not trigger another lookup.
+func appendWorkDomainRoute(ctx *BuildContext, match RouteRule) {
+	resolve := match
+	resolve.Inbound, resolve.Action = []string{"mixed-in"}, "resolve"
+	match.Action, match.Outbound = "route", TagDirectOVPN
+	ctx.RouteRules = append(ctx.RouteRules, resolve, match)
+}
+
+func rejectWorkDomains(ctx *BuildContext, domains []string) {
+	var zones []string
+	for _, raw := range domains {
+		if zone := corporateSuffix(raw); zone != "" {
+			zones = append(zones, zone)
+		}
+	}
+	if len(zones) == 0 {
+		return
+	}
+	zones = dedupStrings(zones)
+	ctx.DNSRules = append(ctx.DNSRules, DNSRule{Action: "reject", DomainSuffix: zones})
+	ctx.RouteRules = append(ctx.RouteRules, RouteRule{Action: "reject", DomainSuffix: zones})
 }
 
 // sing-box matches the apex and subdomains only when the suffix has no
@@ -139,19 +161,40 @@ func corporateDNS(ctx *BuildContext, settings model.AppSettings, ovpn *OpenVPNRu
 		return ordered
 	}
 	defaults := register(ovpn.DNSServers)
-	policies := slices.Sorted(maps.Keys(ovpn.DomainResolvers))
+	// Sort missing and active policies together. An absent child policy
+	// cannot inherit a broader work or regional resolver during reconnect.
+	namespaces := make(map[string][]string, len(ovpn.DomainResolvers)+len(ovpn.ReservedDomains))
+	for _, name := range ovpn.ReservedDomains {
+		namespaces[corporateSuffix(name)] = nil
+	}
+	for name, servers := range ovpn.DomainResolvers {
+		namespaces[corporateSuffix(name)] = servers
+	}
+	rejecting := false
+	for _, servers := range namespaces {
+		if len(servers) == 0 {
+			rejecting = true
+			break
+		}
+	}
+	policies := slices.Sorted(maps.Keys(namespaces))
 	slices.SortStableFunc(policies, func(a, b string) int {
-		return len(corporateSuffix(b)) - len(corporateSuffix(a))
+		return len(b) - len(a)
 	})
-	for _, key := range policies {
-		suffix := corporateSuffix(key)
+	for _, suffix := range policies {
 		if suffix == "" {
 			continue
 		}
-		suffixes = append(suffixes, suffix)
-		if servers := register(ovpn.DomainResolvers[key]); len(servers) > 0 {
-			appendCorporateRules(ctx, DNSRule{DomainSuffix: []string{suffix}}, servers)
+		if len(namespaces[suffix]) == 0 {
+			rejectWorkDomains(ctx, []string{suffix})
+			continue
 		}
+		// A valid child of a reserved parent must still be reachable.
+		if rejecting {
+			appendWorkDomainRoute(ctx, RouteRule{DomainSuffix: []string{suffix}})
+		}
+		suffixes = append(suffixes, suffix)
+		appendCorporateRules(ctx, DNSRule{DomainSuffix: []string{suffix}}, register(namespaces[suffix]))
 	}
 	suffixes = dedupStrings(suffixes)
 	appendCorporateRules(ctx, DNSRule{DomainSuffix: suffixes, DomainRegex: []string{`^[^.]+$`}}, defaults)

@@ -122,6 +122,13 @@ func LoadSingBoxFromJSON(configBytes []byte, singBoxExePath string) (*SingBoxMod
 			if r.Outbound == "" {
 				return nil, fmt.Errorf("route.rules[%d]: нет outbound", i)
 			}
+		case "resolve":
+			// The client resolves work names inside the local proxy. Do not
+			// silently accept a catch-all resolve or one meant for TUN.
+			if len(r.Inbound) != 1 || r.Inbound[0] != "mixed-in" || r.Outbound != "" ||
+				len(r.Domain)+len(r.DomainSuffix)+len(r.DomainRegex) == 0 || len(r.IPCIDR) != 0 || r.IPIsPrivate {
+				return nil, fmt.Errorf("route.rules[%d]: unsupported resolve scope", i)
+			}
 		case "sniff", "hijack-dns", "reject":
 		default:
 			return nil, fmt.Errorf("route.rules[%d]: неподдерживаемое действие", i)
@@ -182,6 +189,10 @@ func (m *SingBoxModel) ResolveDNS(domain string, hasAAAA bool) (server string, r
 
 // Synthetic status of the evaluated primary resolver, without any packets.
 func (m *SingBoxModel) resolveWithResponse(domain string, hasAAAA bool, rcode string) (string, bool, bool) {
+	return m.resolveFor(domain, hasAAAA, rcode, "svchost.exe", `C:\Windows\System32\svchost.exe`)
+}
+
+func (m *SingBoxModel) resolveFor(domain string, hasAAAA bool, rcode, process, processPath string) (string, bool, bool) {
 	if domain == "" {
 		return "", false, false
 	}
@@ -200,11 +211,8 @@ func (m *SingBoxModel) resolveWithResponse(domain string, hasAAAA bool, rcode st
 			continue
 		}
 		evaluated = ""
-		// В Windows DNS-клиент — это svchost.exe (Dnscache), поэтому правила DNS по process_path игры НЕ срабатывают для обычных программ!
-		if len(r.ProcessName) > 0 || len(r.ProcessPath) > 0 || len(r.ProcessRegex) > 0 {
-			if !matchProc("svchost.exe", `C:\Windows\System32\svchost.exe`, r.ProcessName, r.ProcessPath, r.ProcessRegex) {
-				continue
-			}
+		if !matchProc(process, processPath, r.ProcessName, r.ProcessPath, r.ProcessRegex) {
+			continue
 		}
 		if !matchDomainConditions(cleanDom, r.Domain, r.DomainSuffix, r.DomainRegex) {
 			continue
@@ -229,6 +237,10 @@ func (m *SingBoxModel) resolveWithResponse(domain string, hasAAAA bool, rcode st
 
 // EvaluateRoute прогоняет пакет через route.rules sing-box, отслеживая ловушку принятия TCPv6 до/после sniff!
 func (m *SingBoxModel) EvaluateRoute(req FlowRequest, ipVer int, destIP string) (outbound string, matchedDesc string, afterSniff bool) {
+	return m.evaluateRoute(req, ipVer, destIP, &FlowTrace{})
+}
+
+func (m *SingBoxModel) evaluateRoute(req FlowRequest, ipVer int, destIP string, tr *FlowTrace) (outbound string, matchedDesc string, afterSniff bool) {
 	if m == nil || !m.Enabled {
 		return "direct", "vpn-off", false
 	}
@@ -277,6 +289,16 @@ func (m *SingBoxModel) EvaluateRoute(req FlowRequest, ipVer int, destIP string) 
 			}
 		}
 		switch r.Action {
+		case "resolve":
+			// CONNECT supplies the hostname. Only a matched resolve action
+			// consults the configured DNS rules before the outbound is chosen.
+			var blocked bool
+			tr.DNSServerUsed, tr.DNSReturnedIPv6, blocked = m.resolveFor(cleanDom, req.DestIPv6 != "", "NOERROR", req.ProcessName, req.ProcessPath)
+			if blocked {
+				return "reject", "dns-reject", sniffed
+			}
+			parsedIP = net.ParseIP(destIP)
+			continue
 		case "sniff":
 			sniffed = true
 			continue

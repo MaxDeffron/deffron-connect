@@ -9,6 +9,33 @@ import (
 	"net-dpi-emulator/internal/sim"
 )
 
+func TestOpenVPNExclusionNeedsWindowsRoute(t *testing.T) {
+	host := sim.DefaultUserPCTopology()
+	m := &sim.SingBoxModel{Enabled: true, HasTUN: true, TUNExcluded: []string{"10.42.0.0/16"}, RouteFinal: "proxy-select"}
+	eng := sim.Engine{Host: host, SingBox: m}
+	req := sim.FlowRequest{Network: "tcp", DestIPv4: "10.42.2.20", DestPort: 443, PreResolved: true, ExpectPath: "os-openvpn"}
+	for _, tc := range []struct {
+		routes []string
+		tap    int
+		want   bool
+	}{
+		{nil, 24, false}, {[]string{"10.43.0.0/16"}, 24, false},
+		{[]string{"10.42.0.0/16"}, 0, false}, {[]string{"10.42.0.0/16"}, 11, false},
+		{[]string{"10.42.0.0/16"}, 24, true},
+	} {
+		eng.Host.OpenVPNRoutes, eng.Host.OpenVPNTapIfIdx = tc.routes, tc.tap
+		tr := eng.TraceFlow(req)
+		ok, _ := EvaluateVerdict(tr)
+		if ok != tc.want || (ok && tr.EgressIfIdx != tc.tap) {
+			t.Fatal(tc, tr)
+		}
+	}
+	m.TUNExcluded = nil
+	if ok, _ := EvaluateVerdict(eng.TraceFlow(req)); ok {
+		t.Fatal("accepted a missing TUN exclusion")
+	}
+}
+
 func TestExpectedRoutesComeFromSettings(t *testing.T) {
 	for _, tt := range []struct {
 		name                   string

@@ -13,16 +13,21 @@ import (
 	"myvpn/internal/model"
 )
 
-// Both the Wintun and OpenVPN DCO driver INF files specify IF_TYPE_PROP_VIRTUAL.
+// IF_TYPE_PROP_VIRTUAL. Work interfaces require additional identity checks.
 const virtualInterface uint32 = 53
 
 // Filters within our sublayer run in descending weight order. Permits are
 // soft so they cannot defeat another firewall's block.
 const (
-	defaultBlock = 10
-	directPermit = 20
-	dnsBlock     = 30
-	systemPermit = 40
+	defaultBlock  = 10
+	directPermit  = 20
+	dnsBlock      = 30
+	corePermit    = 40
+	workFallback  = 50
+	workPermit    = 60
+	workDNSBlock  = 70
+	workDNSPermit = 80
+	systemPermit  = 90
 )
 
 type family struct {
@@ -48,18 +53,24 @@ func eq(field wf.FieldID, value any) *wf.Match {
 	return &wf.Match{Field: field, Op: wf.MatchTypeEqual, Value: value}
 }
 
-func policy(s model.AppSettings, core string, h hostInfo) ([]*wf.Rule, error) {
+type addRule func(string, uint64, wf.Action, ...*wf.Match)
+
+func policy(s model.AppSettings, core string, h hostInfo) ([]*wf.Rule, model.OpenVPNGuardInfo, error) {
+	var work model.OpenVPNGuardInfo
 	if s.DryRunMode || (s.Mode != model.ModeTUN && s.Mode != model.ModeTUNAndProxy) {
-		return nil, errors.New("kill switch requires a live TUN session")
+		return nil, work, errors.New("kill switch requires a live TUN session")
 	}
 	if !strings.EqualFold(filepath.Base(core), "sing-box.exe") {
-		return nil, errors.New("unexpected VPN core executable")
+		return nil, work, errors.New("unexpected VPN core executable")
 	}
 	coreID, err := executable(core, h.resolve)
 	if err != nil {
-		return nil, fmt.Errorf("resolve VPN core application ID: %w", err)
+		return nil, work, fmt.Errorf("resolve VPN core application ID: %w", err)
 	}
-	dhcpID, _ := executable(h.dhcpHost, h.resolve)
+	serviceID, err := executable(h.serviceHost, h.resolve)
+	if err != nil {
+		serviceID = ""
+	}
 	direct := directApps(s, h)
 	lan := s.BypassLAN && s.PerApp.Mode != model.PerAppWhitelist && !hasOverrides(s)
 
@@ -71,7 +82,7 @@ func policy(s model.AppSettings, core string, h hostInfo) ([]*wf.Rule, error) {
 				Action: action, HardAction: action == wf.ActionBlock, Conditions: conditions,
 			})
 		}
-		add("core", systemPermit, wf.ActionPermit, eq(wf.FieldALEAppID, coreID))
+		add("core", corePermit, wf.ActionPermit, eq(wf.FieldALEAppID, coreID))
 		add("loopback", systemPermit, wf.ActionPermit, &wf.Match{
 			Field: wf.FieldFlags, Op: wf.MatchTypeFlagsAllSet, Value: wf.ConditionFlagIsLoopback,
 		})
@@ -86,8 +97,8 @@ func policy(s model.AppSettings, core string, h hostInfo) ([]*wf.Rule, error) {
 		for _, dest := range f.dhcpDest {
 			dhcp(eq(wf.FieldIPRemoteAddress, netip.MustParsePrefix(dest)))
 		}
-		if dhcpID != "" {
-			dhcp(eq(wf.FieldALEAppID, dhcpID))
+		if serviceID != "" {
+			dhcp(eq(wf.FieldALEAppID, serviceID))
 		}
 		if f.tun.Is6() {
 			// In WFP, local and remote ports carry the ICMP type and code.
@@ -112,12 +123,60 @@ func policy(s model.AppSettings, core string, h hostInfo) ([]*wf.Rule, error) {
 		for _, app := range direct {
 			add("direct app", directPermit, wf.ActionPermit, eq(wf.FieldALEAppID, app))
 		}
-		if s.OpenVPN.Enabled && h.openVPNLUID != 0 {
-			add("OpenVPN DCO", directPermit, wf.ActionPermit, eq(wf.FieldIPLocalInterface, h.openVPNLUID))
+		if s.OpenVPN.Enabled && f.tun.Is4() {
+			work = addWorkRules(add, h, coreID, serviceID)
 		}
 		add("block fallback", defaultBlock, wf.ActionBlock)
 	}
-	return rules, nil
+	return rules, work, nil
+}
+
+func addWorkRules(add addRule, h hostInfo, coreID, serviceID string) model.OpenVPNGuardInfo {
+	w := h.work
+	info := w.info
+	if info.State == "" {
+		info.State = "unknown"
+	}
+	if info.IfLUID == 0 || info.IfIndex == 0 || len(w.routes) == 0 {
+		return info
+	}
+	local := eq(wf.FieldIPLocalInterface, info.IfLUID)
+	nextHop := eq(wf.FieldIPNexthopInterface, info.IfLUID)
+	for _, route := range w.routes {
+		dst := eq(wf.FieldIPRemoteAddress, route)
+		// A stale route must not fall through to the home LAN, a direct
+		// app, or the core's general permit if the work adapter vanishes.
+		add("OpenVPN scoped route", workPermit, wf.ActionPermit, local, nextHop, dst)
+		add("OpenVPN route fallback", workFallback, wf.ActionBlock, dst)
+	}
+	info.Routes = len(w.routes)
+	for _, port := range []uint16{53, 853} {
+		add("OpenVPN DNS fallback", workDNSBlock, wf.ActionBlock, local, eq(wf.FieldIPRemotePort, port))
+	}
+	// Preserve split DNS inside the core. A separate exception allows
+	// the system DNS client to use the same approved endpoints. Never
+	// degrade to a svchost-only or interface-only DNS rule.
+	for _, ip := range w.dns {
+		for _, proto := range []wf.IPProto{wf.IPProtoUDP, wf.IPProtoTCP} {
+			dst := eq(wf.FieldIPRemoteAddress, ip)
+			protocol := eq(wf.FieldIPProtocol, proto)
+			port := eq(wf.FieldIPRemotePort, uint16(53))
+			add("OpenVPN core DNS", workDNSPermit, wf.ActionPermit,
+				local, nextHop, dst, protocol, port, eq(wf.FieldALEAppID, coreID))
+			if serviceID != "" && h.dnsClient != nil {
+				add("OpenVPN system DNS", workDNSPermit, wf.ActionPermit,
+					local, nextHop, dst, protocol, port, eq(wf.FieldALEAppID, serviceID), eq(wf.FieldALEUserID, h.dnsClient))
+			}
+		}
+	}
+	if len(w.dns) != 0 {
+		if serviceID == "" || h.dnsClient == nil {
+			info.State = "unknown"
+		} else {
+			info.State, info.DNS = "ready", len(w.dns)
+		}
+	}
+	return info
 }
 
 // ALE cannot enforce the domain rules which precede app exclusions in the

@@ -4,7 +4,7 @@ import { api, type SettingsPatch } from '../api/client';
 import { AppSettings, DomainStrategy, FailoverSettings, Profile, RuntimeStatus } from '../types/api';
 import { WindowCloseSetting } from './WindowClose';
 import { IconShield, IconSliders } from './Icons';
-import { failoverModes } from '../connection';
+import { failoverModes, openVPNGuard } from '../connection';
 import { PriorityList } from './PriorityList';
 
 const modeHints = {
@@ -21,6 +21,42 @@ interface Props {
   onRefreshAll: () => Promise<void>;
   onNotify: (msg: string) => void;
   onGoRules?: (filter?: 'all' | 'dpi' | 'direct' | 'vpn' | 'block') => void;
+}
+
+function OpenVPNDiagnostics({ settings, status }: Pick<Props, 'settings' | 'status'>) {
+  const { t } = useI18n();
+  const info = status.openvpn;
+  const guard = openVPNGuard(settings, status);
+  if (!settings.openvpn.enabled || (!info.adapter_up && !guard)) return null;
+  const dns = info.dns_count ?? info.dns_servers?.length;
+  const domains = info.domains_count ?? info.dns_suffixes?.length;
+  return (
+    <div className="panel-subtle openvpn-diagnostics text-sub">
+      {info.adapter_up && (
+        <div className="row">
+          {info.driver && <span className="badge">{info.driver === 'other' ? t('Другой драйвер') : info.driver.toUpperCase()}</span>}
+          <span className="badge">{t('Маршруты · {count}', { count: info.routes_count })}</span>
+          {dns != null && <span className="badge">{t('DNS-серверы · {count}', { count: dns })}</span>}
+          {domains != null && <span className="badge">{t('Рабочие домены · {count}', { count: domains })}</span>}
+        </div>
+      )}
+      {guard && (
+        <div className="row" role="status">
+          {guard.warning && <span className="warning">{t(guard.warning)}</span>}
+          {guard.state === 'updating' && t('Служба обновляет правила Kill Switch для OpenVPN…')}
+          {guard.state === 'ready' && <span>{t('Правила Kill Switch установлены.')}</span>}
+          {(guard.state === 'ready' || guard.state === 'no_dns') && (
+            <>
+              {info.guard_routes != null && <span className="badge">{t('Разрешено подсетей · {count}', { count: info.guard_routes })}</span>}
+              {info.guard_dns != null && <span className="badge">{t('Разрешено DNS-серверов · {count}', { count: info.guard_dns })}</span>}
+            </>
+          )}
+        </div>
+      )}
+      {info.adapter_up && dns === 0 && <div>{t('Рабочие DNS-серверы не обнаружены. Проверьте настройки DNS в профиле OpenVPN.')}</div>}
+      {info.adapter_up && !!dns && domains === 0 && <div>{t('Если внутренний сайт не открывается, добавьте его имя в рабочие домены.')}</div>}
+    </div>
+  );
 }
 
 type Draft = Omit<SettingsPatch, 'mixed_port' | 'mtu'> & {
@@ -164,16 +200,18 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, profiles, onRef
           />
         </div>
       </div>
-      <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <section id="openvpn-settings" tabIndex={-1} aria-labelledby="openvpn-title" className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="between">
           <div>
-            <div className="row">
-              <span className="panel-title">{t('Совместимость с OpenVPN')}</span>
-              <span className={status.openvpn.adapter_up ? 'badge badge-success' : 'badge'}>
+            <div className="row openvpn-header">
+              <span id="openvpn-title" className="panel-title">{t('Совместимость с OpenVPN')}</span>
+              <span className="badge">
                 {!form.openvpn.enabled
                   ? t('Выключена')
+                  : !settings.openvpn.enabled
+                  ? t('Включится после сохранения')
                   : status.openvpn.adapter_up
-                  ? t('{adapter} (маршрутов: {count})', { adapter: status.openvpn.interface_name || 'OpenVPN', count: status.openvpn.routes_count })
+                  ? status.openvpn.interface_name || 'OpenVPN'
                   : t('Ожидание адаптера…')}
               </span>
             </div>
@@ -195,6 +233,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, profiles, onRef
           </label>
         </div>
 
+        {form.openvpn.enabled && <OpenVPNDiagnostics settings={settings} status={status} />}
         {form.openvpn.enabled && (
           <div className="grid-2">
             <div>
@@ -203,7 +242,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, profiles, onRef
               </label>
               <input
                 className="input mono"
-                placeholder={t('Автопоиск в OpenVPN Connect или vpn.example.com')}
+                placeholder={t('Автопоиск в OpenVPN Connect')}
                 value={form.openvpn.gateway_host || ''}
                 onChange={(e) =>
                   setDraft({
@@ -214,13 +253,16 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, profiles, onRef
               />
             </div>
             <div>
-              <label className="text-muted">{t('Рабочие домены через запятую')}</label>
+              <label className="text-muted" htmlFor="work-domains">{t('Рабочие домены через запятую')}</label>
               <input
+                id="work-domains"
+                aria-describedby="work-domains-hint"
                 className="input mono"
                 placeholder="corp.example.com, intranet.example.com"
                 value={draft.domains ?? (settings.openvpn.custom_domains || []).join(', ')}
                 onChange={(e) => setDraft({ ...draft, domains: e.target.value })}
               />
+              <div className="text-muted" id="work-domains-hint">{t('Укажите имя сайта без https:// и пути. Правило охватит и его поддомены.')}</div>
             </div>
             <div>
               <label className="text-muted">{t('Рабочие подсети (необязательно)')}</label>
@@ -247,7 +289,7 @@ export const SettingsTab: React.FC<Props> = ({ settings, status, profiles, onRef
             </div>
           </div>
         )}
-      </div>
+      </section>
 
       <div className="panel" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         <div className="between">

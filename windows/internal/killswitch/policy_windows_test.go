@@ -61,7 +61,7 @@ next:
 
 func rulesFor(t *testing.T, s model.AppSettings, h hostInfo) []*wf.Rule {
 	t.Helper()
-	r, err := policy(s, testCore, h)
+	r, _, err := policy(s, testCore, h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,9 +205,14 @@ func TestExplicitDirectExceptionsOnly(t *testing.T) {
 
 func TestOpenVPNIdentityAndLUID(t *testing.T) {
 	const driver = "OpenVPN Data Channel Offload"
+	const tap = "TAP-Windows Adapter V9 for OpenVPN Connect"
 	row := windows.MibIfRow2{InterfaceLuid: 1234, Type: 53, OperStatus: windows.IfOperStatusUp}
 	copy(row.Alias[:], windows.StringToUTF16(driver))
-	for desc, want := range map[string]bool{driver: true, driver + " #2": true, driver + " spoof": false, "Wintun Userspace Tunnel": false, "TAP-Windows Adapter V9": false, "Ethernet": false} {
+	for desc, want := range map[string]bool{
+		driver: true, driver + " #2": true, driver + " spoof": false,
+		tap: true, tap + " #3": true, tap + " #0": false, tap + " old": false,
+		"Wintun Userspace Tunnel": false, "TAP-Windows Adapter V9": false, "Ethernet": false,
+	} {
 		copy(row.Description[:], windows.StringToUTF16(desc))
 		if isOpenVPN(&row, "") != want {
 			t.Fatalf("wrong decision for %q", desc)
@@ -229,13 +234,12 @@ func TestOpenVPNIdentityAndLUID(t *testing.T) {
 
 	h := fakeHost()
 	h.openVPNPaths = openVPNPaths(`C:\Program Files`)
-	h.openVPNLUID = 1234
 	s := model.DefaultSettings()
 	f := flow{wf.FieldIPLocalInterface: uint64(1234), wf.FieldIPRemoteAddress: netip.MustParseAddr("203.0.113.4")}
 	f.check(t, rulesFor(t, s, h), false)
 	s.OpenVPN.Enabled = true
 	r := rulesFor(t, s, h)
-	f.check(t, r, true)
+	f.check(t, r, false)
 	f[wf.FieldIPRemotePort] = uint16(53)
 	f.check(t, r, false)
 	f[wf.FieldIPRemotePort] = uint16(443)

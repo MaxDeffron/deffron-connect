@@ -2,6 +2,7 @@ package sim
 
 import (
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 )
@@ -62,7 +63,9 @@ func (e *Engine) TraceFlow(req FlowRequest) FlowTrace {
 
 	// CONNECT по имени и подключение к уже известному IP не вызывают Dnscache.
 	var dnsRejected bool
-	if !mixed && !req.PreResolved {
+	if mixed {
+		tr.SingBoxOutbound, tr.SingBoxRuleMatch, _ = e.SingBox.evaluateRoute(req, tr.SelectedIPFamily, req.DestIPv4, &tr)
+	} else if !req.PreResolved {
 		tr.DNSServerUsed, tr.DNSReturnedIPv6, dnsRejected = e.SingBox.ResolveDNS(req.Domain, req.DestIPv6 != "")
 	}
 	if req.ExpectDNS != "" && req.ExpectDNS != tr.DNSServerUsed {
@@ -77,7 +80,7 @@ func (e *Engine) TraceFlow(req FlowRequest) FlowTrace {
 
 	// Шаг 2. Выбор IPv6 vs IPv4 (Happy Eyeballs браузера при наличии ::/0 на TUN)
 	destIP := req.DestIPv4
-	if tr.DNSReturnedIPv6 && req.DestIPv6 != "" {
+	if !mixed && tr.DNSReturnedIPv6 && req.DestIPv6 != "" {
 		outV6, ruleV6, afterSniff := e.SingBox.EvaluateRoute(req, 6, req.DestIPv6)
 		if outV6 == "reject" && !afterSniff {
 			// Ранний отказ IPv6 допускает повторную попытку по IPv4.
@@ -97,10 +100,18 @@ func (e *Engine) TraceFlow(req FlowRequest) FlowTrace {
 	}
 
 	// Шаг 3. Маршрутизация IPv4 или имени из CONNECT.
-	if tr.SelectedIPFamily != 6 {
+	if !mixed && tr.SelectedIPFamily != 6 {
 		tr.SingBoxOutbound, tr.SingBoxRuleMatch, _ = e.SingBox.EvaluateRoute(req, tr.SelectedIPFamily, destIP)
 	}
 
+	// An exclusion delegates the decision to Windows. It is not by itself
+	// evidence of either a physical exit or a working corporate adapter.
+	if tr.SingBoxRuleMatch == "route-exclude-address" && e.Host.OpenVPNTapIfIdx > 0 &&
+		e.Host.OpenVPNTapIfIdx != e.Host.PhysicalIfIdx && matchCIDRStrings(net.ParseIP(destIP), e.Host.OpenVPNRoutes) {
+		tr.EgressIfIdx = e.Host.OpenVPNTapIfIdx
+		tr.ViaWorkRoute = true
+		return tr
+	}
 	switch tr.SingBoxOutbound {
 	case "reject":
 		tr.DeliveredOK = false

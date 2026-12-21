@@ -47,6 +47,7 @@ type Controller struct {
 	sessionID          uint64
 	failover           failoverRuntime
 	serviceGuard       bool
+	openVPNGuard       model.OpenVPNGuardInfo
 	servicePending     bool
 	protectionExpected bool
 	lastServiceCheck   time.Time
@@ -87,7 +88,13 @@ func NewController(rootDir string) (*Controller, error) {
 		}
 	}
 	_ = service.SyncAppAutostartRegistry(settings.LaunchOnStartup)
-	c.SyncOpenVPNWatcher()
+	st := c.SyncOpenVPNWatcher()
+	c.mu.Lock()
+	if !c.usingServiceCore || c.openVPNGuard.SnapshotID != "" {
+		c.ovpnWatcher.Applied(st)
+		c.ovpnWatcher.CheckGuard(c.openVPNGuard.SnapshotID)
+	}
+	c.mu.Unlock()
 	go func() {
 		time.Sleep(2 * time.Second)
 		c.AutoRefreshStaleProfiles()
@@ -108,7 +115,7 @@ func newController(rootDir string, store *Store) *Controller {
 		journal:     netguard.NewJournalStore(dataDir),
 		svcClient:   service.NewClient(dataDir),
 		isAdmin:     service.IsCurrentProcessAdmin,
-		ovpnWatcher: openvpn.NewWatcher(),
+		ovpnWatcher: openvpn.NewWatcher(openvpn.DetectLiveOpenVPN),
 		state:       model.StateDisconnected,
 		probeExitIP: probeExitIP,
 	}
@@ -128,21 +135,24 @@ func (c *Controller) clash() *engine.ClashClient {
 
 // SyncOpenVPNWatcher синхронизирует фоновый монитор адаптера OpenVPN при смене настроек или старте.
 func (c *Controller) SyncOpenVPNWatcher() *configgen.OpenVPNRuntimeState {
-	return c.ovpnWatcher.SyncState(c.store.GetSettings, func(st *configgen.OpenVPNRuntimeState) {
-		c.mu.Lock()
-		isConnected := c.state == model.StateConnected && !c.shuttingDown
-		sessionID := c.sessionID
-		c.mu.Unlock()
+	return c.ovpnWatcher.SyncState(c.store.GetSettings, c.onOpenVPNChange)
+}
 
-		if st.AdapterUp {
-			c.localRunner.AppendLog("info", "client", fmt.Sprintf("Подхвачен адаптер OpenVPN «%s» (маршрутов: %d)", st.InterfaceName, len(st.RoutesCIDR)))
-		} else {
-			c.localRunner.AppendLog("info", "client", "Адаптер OpenVPN отключился, возврат к стандартным маршрутам")
-		}
-		if isConnected {
-			go c.reconnectIfConnected(context.Background(), sessionID)
-		}
-	})
+// Wait for a pending connect (including UAC) instead of dropping adapter
+// changes during StateConnecting. A manual disconnect always wins.
+func (c *Controller) onOpenVPNChange(ctx context.Context, st *configgen.OpenVPNRuntimeState) error {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if ctx.Err() != nil || !c.ovpnWatcher.Pending(st) {
+		return nil
+	}
+	if !c.isConnected() {
+		// No live core. Connect always obtains a fresh snapshot.
+		c.ovpnWatcher.Applied(st)
+		return nil
+	}
+	c.localRunner.AppendLog("info", "client", "Изменились параметры OpenVPN, обновление маршрутов и DNS")
+	return c.connectLocked(ctx)
 }
 
 func (c *Controller) buildConfigBytesFromState(settings model.AppSettings, ovpnState *configgen.OpenVPNRuntimeState) ([]byte, error) {
@@ -331,9 +341,13 @@ func (c *Controller) connectLocked(ctx context.Context) error {
 		// Proxy-only mode always uses our local runner.
 		return c.endSessionLocked(ctx, errors.Join(err, c.localRunner.Stop()))
 	}
+	if ovpnState != nil {
+		c.ovpnWatcher.Applied(ovpnState)
+	}
 	now := time.Now()
 	c.mu.Lock()
 	c.state = model.StateConnected
+	c.openVPNGuard = model.OpenVPNGuardInfo{}
 	c.usingServiceCore = useService
 	c.protectionExpected = settings.ProtectTunnel()
 	c.coreWarning = ""
@@ -435,7 +449,7 @@ func (c *Controller) Status(ctx context.Context) model.RuntimeStatus {
 	}
 	activeID, selectedTag := c.store.Selection()
 	settings := c.store.GetSettings()
-	ovpnCur := c.ovpnWatcher.CurrentState()
+	ovpnCur, ovpnPending := c.ovpnWatcher.Snapshot()
 	version := c.localRunner.SingBoxVersion()
 
 	c.mu.Lock()
@@ -461,14 +475,7 @@ func (c *Controller) Status(ctx context.Context) model.RuntimeStatus {
 		ProxyWarning:      c.proxyWarning,
 		Traffic:           c.traffic,
 		Service:           svcSt,
-		OpenVPN: model.OpenVPNLiveInfo{
-			Enabled:       settings.OpenVPN.Enabled,
-			AdapterUp:     ovpnCur.AdapterUp,
-			InterfaceName: ovpnCur.InterfaceName,
-			RoutesCount:   len(ovpnCur.RoutesCIDR),
-			DNSServers:    ovpnCur.DNSServers,
-			DNSSuffixes:   ovpnCur.DNSSuffixes,
-		},
+		OpenVPN:           openVPNInfo(settings, ovpnCur, ovpnPending, c.serviceGuard, unknown, c.openVPNGuard),
 		DPI:               dpiCur,
 		SingBoxVersion:    version,
 		SelfHealTriggered: c.healNotice,

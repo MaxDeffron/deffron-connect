@@ -18,7 +18,7 @@ const (
 )
 
 func fakeHost() hostInfo {
-	return hostInfo{dhcpHost: testSvc, resolve: func(path string) (string, error) {
+	return hostInfo{serviceHost: testSvc, resolve: func(path string) (string, error) {
 		if strings.Contains(path, "missing") {
 			return "", errors.New("missing")
 		}

@@ -78,6 +78,14 @@ func CorporateFlows() []sim.FlowRequest {
 		{Name: "OpenVPN corporate address", Domain: "portal.corp.test", DestIPv4: "192.0.2.70", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "dns-ovpn", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
 		{Name: "OpenVPN short name", Domain: "intranet", DestIPv4: "192.0.2.71", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "dns-ovpn", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
 		{Name: "OpenVPN gateway", DestIPv4: "192.0.2.40", Network: "tcp", DestPort: 443, L7Proto: "tls", PreResolved: true, ExpectPath: "direct", ExpectZeroDPI: true},
+		{Name: "Work DNS before regional .ru", Domain: "portal.int.example.ru", DestIPv4: "10.42.1.70", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "dns-ovpn-3", ExpectPath: "os-openvpn", ExpectZeroDPI: true},
+		{Name: "Work route with cached IP", DestIPv4: "10.42.1.70", PreResolved: true, Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectPath: "os-openvpn", ExpectZeroDPI: true},
+		{Name: "Unavailable work namespace", Domain: "portal.offline.example.ru", DestIPv4: "192.0.2.82", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "reject", ExpectPath: "reject", ExpectZeroDPI: true},
+		{Name: "Other regional .ru", Domain: "public.example.ru", DestIPv4: "192.0.2.83", Network: "tcp", DestPort: 443, L7Proto: "tls", ExpectDNS: "dns-ru", ExpectPath: "direct", ExpectZeroDPI: true},
+		{Name: "CONNECT work suffix", MixedInbound: "mixed-in", Domain: "portal.corp.test", DestIPv4: "192.0.2.70", Network: "tcp", DestPort: 443, ExpectDNS: "dns-ovpn", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
+		{Name: "CONNECT short name", MixedInbound: "mixed-in", Domain: "intranet", DestIPv4: "192.0.2.71", Network: "tcp", DestPort: 443, ExpectDNS: "dns-ovpn", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
+		{Name: "CONNECT work policy before regional .ru", MixedInbound: "mixed-in", Domain: "portal.int.example.ru", DestIPv4: "10.42.1.70", Network: "tcp", DestPort: 443, ExpectDNS: "dns-ovpn-3", ExpectPath: "direct-ovpn", ExpectZeroDPI: true},
+		{Name: "CONNECT unavailable work namespace", MixedInbound: "mixed-in", Domain: "portal.offline.example.ru", Network: "tcp", DestPort: 443, ExpectPath: "reject", ExpectZeroDPI: true},
 	}
 }
 
@@ -301,13 +309,18 @@ func EvaluateVerdict(tr sim.FlowTrace) (passed bool, reason string) {
 		}
 		return true, fmt.Sprintf("OK -> VPN (%s), DPI не вмешивался", tr.SingBoxOutbound)
 
+	case "os-openvpn":
+		if !tr.DeliveredOK || !tr.ViaWorkRoute || tr.SingBoxRuleMatch != "route-exclude-address" {
+			return false, "expected a Windows route through the corporate adapter"
+		}
+		return true, "OK -> Windows OpenVPN route"
 	case "direct-ovpn":
 		if !tr.DeliveredOK || tr.SingBoxOutbound != "direct-ovpn" {
 			return false, "expected the corporate adapter"
 		}
 		return true, "OK -> OpenVPN"
 	case "direct":
-		if !tr.DeliveredOK || tr.SingBoxOutbound != "direct" {
+		if !tr.DeliveredOK || tr.SingBoxOutbound != "direct" || tr.ViaWorkRoute {
 			return false, fmt.Sprintf("ожидался прямой выход direct, получено outbound=%s delivered=%v", tr.SingBoxOutbound, tr.DeliveredOK)
 		}
 		return true, fmt.Sprintf("OK -> Direct (физ. адаптер IfIdx=%d)", tr.EgressIfIdx)

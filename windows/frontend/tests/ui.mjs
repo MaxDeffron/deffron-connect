@@ -549,6 +549,103 @@ async function checkProtection(page, settings, saves) {
   await page.unroute('http://ui.test/api/**', handle);
 }
 
+async function checkOpenVPN(page, settings, saves) {
+  const previous = structuredClone(settings.openvpn);
+  const before = saves.length;
+  const info = {
+    enabled: true, adapter_up: true, interface_name: 'WorkVPN', driver: 'dco',
+    routes_count: 5, dns_count: 2, domains_count: 0, guard_state: 'no_dns',
+    dns_servers: ['192.0.2.53'], dns_suffixes: ['work.test'],
+  };
+  const status = { ...fixtures.status, state: 'connected', kill_switch_active: true, openvpn: info };
+  const handle = route => route.fulfill({ json: status });
+  await page.route('http://ui.test/api/status', handle);
+  settings.openvpn.enabled = true;
+  const dashboard = page.locator('.nav-item').first();
+  const settingsTab = page.locator('.nav-item').last();
+  const warning = page.locator('.network-warnings [role=status]');
+  const panel = page.locator('#openvpn-settings');
+  const diagnostics = panel.locator('.openvpn-diagnostics');
+  const reload = async () => {
+    await page.reload();
+    await page.locator('.tunnel-summary').waitFor();
+  };
+  const update = async patch => {
+    Object.assign(info, patch);
+    await page.clock.fastForward(1250);
+  };
+  const screenshot = async name => {
+    assert.ok(await page.locator('main, .statusbar, .network-warnings, #openvpn-settings').evaluateAll(elements =>
+      elements.every(el => el.scrollWidth <= el.clientWidth + 1 && el.clientHeight > 0)));
+    if (shots) await page.screenshot({ animations: 'disabled', path: shots + '/openvpn-' + name + '-900x600.png' });
+  };
+  await page.setViewportSize({ width: 900, height: 600 });
+  await reload();
+  await warning.getByText(/confirm OpenVPN DNS servers/).waitFor();
+  await screenshot('warning-en');
+  await warning.getByRole('button', { name: 'OpenVPN settings' }).click();
+  await panel.locator(':scope:focus').waitFor();
+  await diagnostics.getByText('DCO').waitFor();
+  await diagnostics.getByText('DNS servers · 2').waitFor();
+  await diagnostics.getByText(/add its hostname/).waitFor();
+  assert.doesNotMatch(await diagnostics.innerText(), /192\.0\.2\.53|work\.test|[а-яё]/i);
+  await update({ dns_count: 0 });
+  await diagnostics.getByText(/No work DNS servers/).waitFor();
+  assert.equal(await diagnostics.getByText(/add its hostname/).count(), 0);
+  const domains = panel.getByRole('textbox', { name: /Work domains/ });
+  await domains.fill('portal.work.test');
+  await update({ guard_state: 'updating' });
+  await diagnostics.getByText(/updating Kill Switch rules/).waitFor();
+  await update({ driver: 'tap', guard_state: 'ready', guard_routes: 3, guard_dns: 1, dns_count: 2, domains_count: 2 });
+  await diagnostics.getByText('Kill Switch rules installed.').waitFor();
+  await diagnostics.getByText('Allowed subnets · 3').waitFor();
+  await diagnostics.getByText('Allowed DNS servers · 1').waitFor();
+  assert.equal(await domains.inputValue(), 'portal.work.test');
+  await page.locator('.language-switch [lang=ru]').click();
+  await diagnostics.getByText('TAP').waitFor();
+  await diagnostics.getByText('Правила Kill Switch установлены.').waitFor();
+  await screenshot('ready-ru');
+  await dashboard.click();
+  assert.equal(await warning.count(), 0);
+  await update({ guard_state: 'no_routes' });
+  await warning.getByText(/не подтвердил рабочие подсети/).waitFor();
+  await page.locator('.language-switch [lang=en]').click();
+  await update({ guard_state: 'unsupported', driver: 'other' });
+  await warning.getByText(/select a compatible OpenVPN adapter/).waitFor();
+  await update({ guard_state: 'unknown' });
+  await warning.getByText(/confirm Kill Switch rules/).waitFor();
+  await update({ guard_state: 'updating' });
+  await warning.waitFor({ state: 'detached' });
+  await update({ guard_state: 'waiting', adapter_up: false });
+  await page.getByText('Waiting for OpenVPN…').waitFor();
+  await settingsTab.click();
+  await panel.getByText('Waiting for adapter…').waitFor();
+  assert.equal(await diagnostics.count(), 0);
+  await update({ guard_state: 'unsupported' });
+  await diagnostics.getByText(/select a compatible OpenVPN adapter/).waitFor();
+  assert.equal(await diagnostics.locator('.badge').count(), 0);
+  // Stale or absent filter status must not produce warnings outside a live TUN session.
+  for (const [mode, state, enabled, up, guard, killSwitch = true] of [
+    ['tun', 'disconnected', true, true, 'no_dns'],
+    ['system_proxy', 'connected', true, true, 'no_dns'],
+    ['tun_and_proxy', 'connected', true, true, 'no_dns', false],
+    ['tun', 'connected', false, true, 'no_dns'],
+    ['tun', 'connected', true, false, 'unsupported'],
+    ['tun', 'connected', true, true, undefined],
+  ]) {
+    settings.mode = mode;
+    settings.kill_switch = killSwitch;
+    settings.openvpn.enabled = enabled;
+    status.state = state;
+    Object.assign(info, { adapter_up: up, guard_state: guard });
+    await reload();
+    assert.equal(await warning.count(), 0);
+  }
+  settings.openvpn = previous;
+  assert.equal(saves.length, before);
+  await page.unroute('http://ui.test/api/status', handle);
+}
+
 async function checkExternalIP(page, settings) {
   const status = { ...fixtures.status, active_profile_id: 'demo' };
   const node = { id: 'north', tag: 'north', name: 'North', server: 'north.test', port: 443, protocol: 'tls', last_ping_ms: 64 };
@@ -835,7 +932,7 @@ try {
   await page.getByText('Туннель отключён', { exact: true }).waitFor();
   assert.equal(await page.locator('html').getAttribute('data-brand'), 'deffron');
   assert.equal(await page.title(), clientName);
-  await page.getByText('v1.3.2', { exact: true }).waitFor();
+  await page.getByText('v1.3.3', { exact: true }).waitFor();
   assert.equal(await page.locator('.brand-wordmark').getAttribute('alt'), clientName);
   const author = page.getByRole('link', { name: 'by MaxDeffron', exact: true });
   assert.equal(await author.getAttribute('href'), 'https://github.com/MaxDeffron');
@@ -924,7 +1021,7 @@ try {
   await dialog.getByText('Diagnostics copied to clipboard').waitFor();
   const copied = await page.evaluate(() => window.copied);
   assert.match(copied, /check=ok routes=11 dns=5/);
-  assert.ok(copied.startsWith(clientName + ' v1.3.2'));
+  assert.ok(copied.startsWith(clientName + ' v1.3.3'));
   assert.match(copied, /Deffron Connect Safe Debug Bundle/);
   assert.match(copied, /core=verified\ntun=verified\nservice=verified\ndpi=optional/);
   assert.equal(fileChecks, 1);
@@ -995,6 +1092,7 @@ try {
   await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
   await page.clock.pauseAt(new Date('2026-01-01T00:00:10Z'));
   await checkProtection(page, settings, saves);
+  await checkOpenVPN(page, settings, saves);
   await checkExternalIP(page, settings);
   await page.close();
   console.log(clientName, 'RU + EN, seven tabs, three window sizes');

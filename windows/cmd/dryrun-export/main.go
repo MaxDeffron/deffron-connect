@@ -39,7 +39,7 @@ func main() {
 			{"global", "", false, false, false},
 			{"whitelist", "", true, true, true},
 			{"custom", "", true, true, false},
-			{"openvpn", "", false, false, false},
+			{"openvpn", "", false, true, false},
 		}
 	}
 	for _, test := range cases {
@@ -107,8 +107,11 @@ func (test scenario) export(dir string) error {
 		settings.OpenVPN.Enabled = true
 		settings.DomainStrategy = model.StrategyAsIs
 		ovpn = &configgen.OpenVPNRuntimeState{
-			AdapterUp: true, InterfaceName: "Demo OpenVPN", GatewayIPs: []string{"192.0.2.40/32"},
+			AdapterUp: true, Driver: "tap", InterfaceName: "Demo OpenVPN", GatewayIPs: []string{"192.0.2.40/32"},
 			DNSServers: []string{"192.0.2.53", "192.0.2.54"}, DNSSuffixes: []string{"corp.test"},
+			RoutesCIDR:      []string{"10.42.0.0/16"},
+			DomainResolvers: map[string][]string{".int.example.ru": {"10.42.0.53", "10.42.0.54"}},
+			ReservedDomains: []string{".offline.example.ru"},
 		}
 	}
 	nodes := []model.Node{
